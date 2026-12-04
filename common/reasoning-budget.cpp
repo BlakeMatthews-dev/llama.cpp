@@ -153,7 +153,8 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             // per response, and each should get a fresh budget window.
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
-                ctx->remaining = ctx->budget;
+                // local patch (llama.cpp issue #32836): the budget is global for the response, a new
+                // thinking block continues with what is left instead of getting a fresh window
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
