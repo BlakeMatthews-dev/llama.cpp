@@ -187,7 +187,12 @@ struct moe_hist_state {
     uint64_t              tokens         = 0;  // tokens whose routing has been counted
     uint64_t              tokens_flushed = 0;
     uint64_t              flush_every    = 2048;
-    std::vector<int32_t>  buf;
+
+    // optional sample of per-token routings (env LLAMA_MOE_HIST_TRACE=<file>, LLAMA_MOE_HIST_TRACE_EVERY=<n>):
+    // every n-th target token, the ids of all MoE blocks - enough to study co-occurrence per token offline
+    std::ofstream         trace;
+    uint32_t              trace_every    = 16;
+    uint64_t              trace_count     = 0;
 
     void init(const char * path_, int n_layer_, int n_expert_, int n_expert_used_) {
         if (enabled) {
@@ -204,6 +209,22 @@ struct moe_hist_state {
         counts.assign(size_t(n_layer) * n_expert, 0);
         enabled = true;
         load();
+
+        if (const char * trace_path = std::getenv("LLAMA_MOE_HIST_TRACE"); trace_path != nullptr && trace_path[0] != '\0') {
+            if (const char * e = std::getenv("LLAMA_MOE_HIST_TRACE_EVERY")) {
+                trace_every = std::max<uint32_t>((uint32_t) std::strtoul(e, nullptr, 10), 1u);
+            }
+            trace.open(trace_path, std::ios::binary | std::ios::app);
+            if (trace) {
+                if (trace.tellp() == 0) {
+                    const uint32_t header[3] = { 0x54454F4Du /* "MOET" */, 1u, trace_every };  // magic, version, every
+                    trace.write((const char *) header, sizeof(header));
+                }
+                LLAMA_LOG_INFO("%s: MoE router trace: every %u-th token -> %s\n", __func__, trace_every, trace_path);
+            } else {
+                LLAMA_LOG_WARN("%s: MoE router trace: cannot write %s\n", __func__, trace_path);
+            }
+        }
         LLAMA_LOG_INFO("%s: MoE router histogram: %d blocks x %d experts (top-%d), flush every %llu tokens -> %s\n",
                 __func__, n_layer, n_expert, n_expert_used, (unsigned long long) flush_every, path.c_str());
     }
@@ -283,34 +304,58 @@ struct moe_hist_state {
         std::lock_guard<std::mutex> lock(mu);
 
         int64_t n_tokens = 0;
-        for (const auto & it : items) {
-            ggml_tensor * t = it.ids;
+        std::vector<std::vector<int32_t>> ids_items(items.size());
+        std::vector<size_t> order(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            order[i] = i;
+            ggml_tensor * t = items[i].ids;
             if (t == nullptr || t->type != GGML_TYPE_I32) {
                 continue;
             }
             const size_t nbytes = ggml_nbytes(t);
-            buf.resize(nbytes / sizeof(int32_t));
-            ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
+            std::vector<int32_t> & ids = ids_items[i];
+            ids.resize(nbytes / sizeof(int32_t));
+            ggml_backend_tensor_get(t, ids.data(), 0, nbytes);
 
             const int64_t k  = t->ne[0];  // n_expert_used
             const int64_t nt = t->ne[1];  // n_tokens
             n_tokens = std::max(n_tokens, nt);
 
-            const int     row = std::min(std::max(it.il, 0), n_layer - 1);
+            const int     row = std::min(std::max(items[i].il, 0), n_layer - 1);
             uint64_t *    c   = counts.data() + size_t(row) * n_expert;
-            for (int64_t i = 0; i < k * nt && i < (int64_t) buf.size(); ++i) {
-                const int32_t id = buf[i];
+            for (int64_t j = 0; j < k * nt && j < (int64_t) ids.size(); ++j) {
+                const int32_t id = ids[j];
                 if (id >= 0 && id < n_expert) {
                     c[id]++;
                 }
             }
         }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return items[a].il < items[b].il; });
 
         // the target graph routes every MoE block, the MTP draft graph (a separate llama_context) only its own block:
         // count the tokens of the target graph only, so "tokens" is the number of routed target-model token-columns
         const bool target_graph = items.size() > 1 || n_layer == 1;
 
         tokens += target_graph ? n_tokens : 0;
+
+        // the trace sample: [seq u64][n_blocks u16][k u16][ids...] per sampled target token
+        if (trace && target_graph) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                if (++trace_count % trace_every != 0) {
+                    continue;
+                }
+                const uint64_t seq = tokens - n_tokens + t;
+                uint16_t nb = (uint16_t) items.size(), kk = (uint16_t) n_expert_used;
+                trace.write((const char *) &seq, sizeof(seq));
+                trace.write((const char *) &nb, sizeof(nb));
+                trace.write((const char *) &kk, sizeof(kk));
+                for (size_t oi : order) {
+                    const int64_t k = items[oi].ids->ne[0];
+                    trace.write(reinterpret_cast<const char *>(ids_items[oi].data() + t * k), k * sizeof(int32_t));
+                }
+            }
+            trace.flush();
+        }
         if (tokens - tokens_flushed >= flush_every) {
             write_locked();
         }
@@ -329,6 +374,8 @@ struct moe_hist_state {
             return;
         }
         summary_logged = true;
+        // the trace stays open: short-lived probe contexts also get here, and a closed ofstream
+        // silently drops every later write. it is flushed after each record and closed at exit
 
         // per block: how many experts are needed to cover 99% of the routings
         std::vector<uint64_t> sorted(n_expert);
