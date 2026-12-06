@@ -860,6 +860,15 @@ public:
 };
 
 //
+// diagnostic (env LLAMA_MOE_HIST): one raw router selection per MoE block, see build_moe_ffn
+struct llm_graph_moe_hist {
+    int          il;    // layer index passed to build_moe_ffn (n_layer + k for the k-th nextn block)
+    ggml_tensor * ids;  // contiguous [n_expert_used, n_tokens] I32 output, raw expert ids in [0, n_expert)
+};
+
+// true when LLAMA_MOE_HIST=<path> is set in the environment (read once)
+bool llm_moe_hist_enabled();
+
 // llm_graph_result
 //
 
@@ -1074,6 +1083,9 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // empty unless LLAMA_MOE_HIST is set: the raw router selections of each MoE block in this graph
+    std::vector<llm_graph_moe_hist> t_moe_hist;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1636,6 +1637,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_moe_hist.clear();
 
     params = {};
 
@@ -2406,6 +2408,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+bool llm_moe_hist_enabled() {
+    static const bool enabled = []() {
+        const char * path = std::getenv("LLAMA_MOE_HIST");
+        return path != nullptr && path[0] != '\0';
+    }();
+    return enabled;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2523,6 +2533,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
     cb(selected_experts, "ffn_moe_topk", il);
+
+    // diagnostic (env LLAMA_MOE_HIST): expose the raw router selections as a contiguous graph output, so they can
+    // be read back after the graph has been evaluated. the top-k tensor itself is a strided view of the argsort
+    // output, and the MoE cache remaps the ids used by the expert GEMMs to slot/cpu ids - neither is directly usable.
+    // the ids are the real router ids only without LLAMA_MOE_RANDOM_ROUTING and when they are not supplied externally.
+    if (llm_moe_hist_enabled() && selected_experts_in == nullptr && !cparams.moe_random_routing && n_tokens > 0) {
+        ggml_tensor * hist = ggml_cont(ctx0, selected_experts); // [n_expert_used, n_tokens]
+        ggml_format_name(hist, "ffn_moe_hist-%d", il);
+        ggml_set_output(hist);
+        res->t_moe_hist.push_back({ il, hist });
+        ggml_build_forward_expand(gf, hist);
+    }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented

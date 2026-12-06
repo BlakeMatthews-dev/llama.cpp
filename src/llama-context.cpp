@@ -17,11 +17,19 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 //
 // llama_context
@@ -159,6 +167,200 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+// diagnostic: MoE router selection histogram (env LLAMA_MOE_HIST=<file>, optional LLAMA_MOE_HIST_FLUSH=<tokens>)
+// counts, per MoE block and expert, how many token routings selected the expert. the file is re-read at start-up, so
+// the counts accumulate across restarts, and re-written atomically every LLAMA_MOE_HIST_FLUSH tokens and at shutdown.
+// layout: counts[il * n_expert + id], with il = the layer index passed to build_moe_ffn
+namespace {
+
+struct moe_hist_state {
+    std::string path;
+    int  n_layer       = 0;
+    int  n_expert      = 0;
+    int  n_expert_used = 0;
+    bool enabled        = false;
+    bool summary_logged = false;
+
+    std::mutex            mu;
+    std::vector<uint64_t> counts;  // [n_layer][n_expert]
+    uint64_t              tokens         = 0;  // tokens whose routing has been counted
+    uint64_t              tokens_flushed = 0;
+    uint64_t              flush_every    = 2048;
+    std::vector<int32_t>  buf;
+
+    void init(const char * path_, int n_layer_, int n_expert_, int n_expert_used_) {
+        if (enabled) {
+            // the MTP draft is a second llama_context of the same model - it shares the counts of the main context
+            return;
+        }
+        path          = path_;
+        n_layer       = std::max(n_layer_, 1);
+        n_expert      = std::max(n_expert_, 1);
+        n_expert_used = n_expert_used_;
+        if (const char * f = std::getenv("LLAMA_MOE_HIST_FLUSH")) {
+            flush_every = std::max<uint64_t>(std::strtoull(f, nullptr, 10), 1);
+        }
+        counts.assign(size_t(n_layer) * n_expert, 0);
+        enabled = true;
+        load();
+        LLAMA_LOG_INFO("%s: MoE router histogram: %d blocks x %d experts (top-%d), flush every %llu tokens -> %s\n",
+                __func__, n_layer, n_expert, n_expert_used, (unsigned long long) flush_every, path.c_str());
+    }
+
+    static bool read_kv(const std::string & s, const char * key, uint64_t & val) {
+        const size_t p = s.find(std::string("\"") + key + "\":");
+        if (p == std::string::npos) {
+            return false;
+        }
+        val = std::strtoull(s.c_str() + p + std::strlen(key) + 3, nullptr, 10);
+        return true;
+    }
+
+    void load() {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            return;
+        }
+        const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        uint64_t l = 0, e = 0, t = 0;
+        if (!read_kv(s, "n_layer", l) || !read_kv(s, "n_expert", e) || !read_kv(s, "tokens", t) ||
+            l != (uint64_t) n_layer || e != (uint64_t) n_expert) {
+            LLAMA_LOG_WARN("%s: MoE router histogram: ignoring %s (shape mismatch)\n", __func__, path.c_str());
+            return;
+        }
+        const size_t p = s.find("\"counts\":[");
+        if (p == std::string::npos) {
+            return;
+        }
+        const char * c = s.c_str() + p + 10;
+        for (size_t i = 0; i < counts.size(); ++i) {
+            char * end = nullptr;
+            const unsigned long long v = std::strtoull(c, &end, 10);
+            if (end == c) {
+                break;
+            }
+            counts[i] += v;
+            c = end;
+            while (*c == ',' || *c == ' ') {
+                c++;
+            }
+        }
+        tokens         = t;
+        tokens_flushed = t;
+        LLAMA_LOG_INFO("%s: MoE router histogram: resumed %s with %llu tokens\n", __func__, path.c_str(), (unsigned long long) t);
+    }
+
+    // caller holds mu
+    void write_locked() {
+        const std::string tmp = path + ".tmp";
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            LLAMA_LOG_WARN("%s: MoE router histogram: cannot write %s\n", __func__, tmp.c_str());
+            return;
+        }
+        f << "{\"format\":1,\"n_layer\":" << n_layer << ",\"n_expert\":" << n_expert
+          << ",\"n_expert_used\":" << n_expert_used << ",\"tokens\":" << tokens << ",\"counts\":[";
+        for (size_t i = 0; i < counts.size(); ++i) {
+            if (i) {
+                f << ',';
+            }
+            f << counts[i];
+        }
+        f << "]}\n";
+        f.close();
+        tokens_flushed = tokens;
+        // atomic replace, so a crash mid-write never leaves a partial file behind
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            LLAMA_LOG_WARN("%s: MoE router histogram: cannot rename %s\n", __func__, tmp.c_str());
+        }
+    }
+
+    void record(ggml_backend_sched_t sched, const std::vector<llm_graph_moe_hist> & items) {
+        // the graph is evaluated asynchronously - the read-back needs the ids of this evaluation
+        ggml_backend_sched_synchronize(sched);
+
+        std::lock_guard<std::mutex> lock(mu);
+
+        int64_t n_tokens = 0;
+        for (const auto & it : items) {
+            ggml_tensor * t = it.ids;
+            if (t == nullptr || t->type != GGML_TYPE_I32) {
+                continue;
+            }
+            const size_t nbytes = ggml_nbytes(t);
+            buf.resize(nbytes / sizeof(int32_t));
+            ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
+
+            const int64_t k  = t->ne[0];  // n_expert_used
+            const int64_t nt = t->ne[1];  // n_tokens
+            n_tokens = std::max(n_tokens, nt);
+
+            const int     row = std::min(std::max(it.il, 0), n_layer - 1);
+            uint64_t *    c   = counts.data() + size_t(row) * n_expert;
+            for (int64_t i = 0; i < k * nt && i < (int64_t) buf.size(); ++i) {
+                const int32_t id = buf[i];
+                if (id >= 0 && id < n_expert) {
+                    c[id]++;
+                }
+            }
+        }
+
+        // the target graph routes every MoE block, the MTP draft graph (a separate llama_context) only its own block:
+        // count the tokens of the target graph only, so "tokens" is the number of routed target-model token-columns
+        const bool target_graph = items.size() > 1 || n_layer == 1;
+
+        tokens += target_graph ? n_tokens : 0;
+        if (tokens - tokens_flushed >= flush_every) {
+            write_locked();
+        }
+    }
+
+    // at shutdown: flush and log how concentrated the routing is. short-lived probe contexts also get here - flush
+    // always, but summarize only once and only when routings were recorded
+    void finish() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!enabled) {
+            return;
+        }
+        write_locked();
+
+        if (tokens == 0 || summary_logged) {
+            return;
+        }
+        summary_logged = true;
+
+        // per block: how many experts are needed to cover 99% of the routings
+        std::vector<uint64_t> sorted(n_expert);
+        int n99_min = n_expert, n99_max = 0;
+        std::vector<int> n99;
+        for (int il = 0; il < n_layer; ++il) {
+            uint64_t total = 0;
+            for (int e = 0; e < n_expert; ++e) {
+                total += counts[size_t(il) * n_expert + e];
+            }
+            if (total == 0) {
+                continue;
+            }
+            std::copy(counts.begin() + size_t(il) * n_expert, counts.begin() + size_t(il + 1) * n_expert, sorted.begin());
+            std::sort(sorted.begin(), sorted.end(), std::greater<uint64_t>());
+            uint64_t acc  = 0;
+            int      need = 0;
+            while (need < n_expert && acc < (total * 99) / 100) {
+                acc += sorted[need++];
+            }
+            n99.push_back(need);
+            n99_min = std::min(n99_min, need);
+            n99_max = std::max(n99_max, need);
+        }
+        LLAMA_LOG_INFO("%s: MoE router histogram: %llu tokens counted, experts covering 99%% of the routings per block: min %d, max %d (of %d)\n",
+                __func__, (unsigned long long) tokens, n99_min, n99_max, n_expert);
+    }
+};
+
+moe_hist_state g_moe_hist;
+
+} // namespace
 
 llama_context::llama_context(
         const llama_model & model,
@@ -391,6 +593,11 @@ llama_context::llama_context(
         }
     }
 
+    // diagnostic: MoE router selection histogram, flushed as JSON for offline expert-pruning analysis
+    if (const char * hist_path = std::getenv("LLAMA_MOE_HIST"); hist_path != nullptr && hist_path[0] != '\0' && hparams.n_expert > 0) {
+        g_moe_hist.init(hist_path, hparams.n_layer() + hparams.n_layer_nextn, hparams.n_expert, hparams.n_expert_used());
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
@@ -620,6 +827,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    g_moe_hist.finish();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -2946,6 +3155,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // the MoE router histogram adds one contiguous copy per MoE block, see build_moe_ffn
+    if (llm_moe_hist_enabled()) {
+        res += 4u*model.hparams.n_layer_all;
+    }
+
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
@@ -3177,6 +3391,15 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    } else if (g_moe_hist.enabled) {
+        // diagnostic: the graph is evaluated asynchronously, the histogram read-back synchronizes it.
+        // the graph lives in one of the ping-pong results, see process_ubatch
+        for (const auto & r : gf_res_prev) {
+            if (r && r->get_gf() == gf && !r->t_moe_hist.empty()) {
+                g_moe_hist.record(sched.get(), r->t_moe_hist);
+                break;
+            }
+        }
     }
 
     // stop polling while the other backends wrap up
