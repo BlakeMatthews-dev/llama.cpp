@@ -332,6 +332,12 @@ struct moe_hist_state {
             }
         }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return items[a].il < items[b].il; });
+        int64_t n_tokens_all = n_tokens;  // the last main block crops its tokens before the MTP hand-off: trace only what every block routed
+        for (const auto & it : items) {
+            if (it.ids && it.ids->type == GGML_TYPE_I32) {
+                n_tokens_all = std::min(n_tokens_all, it.ids->ne[1]);
+            }
+        }
 
         // the target graph routes every MoE block, the MTP draft graph (a separate llama_context) only its own block:
         // count the tokens of the target graph only, so "tokens" is the number of routed target-model token-columns
@@ -341,7 +347,7 @@ struct moe_hist_state {
 
         // the trace sample: [seq u64][n_blocks u16][k u16][ids...] per sampled target token
         if (trace && target_graph) {
-            for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t t = 0; t < n_tokens_all; ++t) {
                 if (++trace_count % trace_every != 0) {
                     continue;
                 }
