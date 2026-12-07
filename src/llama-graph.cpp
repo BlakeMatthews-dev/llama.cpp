@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <fstream>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -399,6 +400,52 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
     res &= n_outputs == params.n_outputs;
 
     return res;
+}
+
+// diagnostic/A-B: see llm_graph_input_moe_mask. the file lists the kept expert ids per block; a bias of
+// -inf on every other expert removes it from the top-k, which is the routing of a pruned model
+static const std::vector<std::vector<float>> * llm_moe_mask() {
+    static const std::vector<std::vector<float>> rows = []() {
+        std::vector<std::vector<float>> r;
+        const char * path = std::getenv("LLAMA_MOE_MASK");
+        if (path == nullptr || path[0] == '\0') {
+            return r;
+        }
+        std::ifstream f(path);
+        if (!f) {
+            LLAMA_LOG_WARN("MoE mask: cannot read %s, no mask\n", path);
+            return r;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            std::vector<int> ids;
+            std::istringstream ls(line);
+            int id;
+            while (ls >> id) {
+                ids.push_back(id);
+            }
+            if (!ids.empty()) {
+                const int n_expert = 1 + *std::max_element(ids.begin(), ids.end());
+                std::vector<float> bias(n_expert, -INFINITY);
+                for (int id : ids) {
+                    bias[id] = 0.0f;
+                }
+                r.push_back(std::move(bias));
+            }
+        }
+        LLAMA_LOG_INFO("MoE mask: %zu blocks masked from %s\n", r.size(), path);
+        return r;
+    }();
+    return &rows;
+}
+
+bool llm_moe_mask_enabled() {
+    return !llm_moe_mask()->empty();
+}
+
+void llm_graph_input_moe_mask::set_input(const llama_ubatch *) {
+    GGML_ASSERT(ggml_backend_buffer_is_host(mask->buffer));
+    memcpy(mask->data, data.data(), ggml_nbytes(mask));
 }
 
 void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
@@ -2454,6 +2501,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         logits = probs_in;
     }
 
+    // diagnostic/A-B: restrict the routing to the kept experts (LLAMA_MOE_MASK), see llm_graph_input_moe_mask
+    if (llm_moe_mask_enabled() && probs_in == nullptr && selected_experts_in == nullptr && !cparams.moe_random_routing) {
+        const auto & rows = *llm_moe_mask();
+        if (il >= 0 && (size_t) il < rows.size()) {
+            logits = ggml_add(ctx0, logits, build_inp_moe_mask(il)); // [n_expert, n_tokens] + [n_expert]
+            cb(logits, "ffn_moe_logits_masked", il);
+        }
+    }
+
     if (gate_inp_b) {
         logits = ggml_add(ctx0, logits, gate_inp_b);
         cb(logits, "ffn_moe_logits_biased", il);
@@ -3112,6 +3168,22 @@ ggml_tensor * llm_graph_context::build_inp_cls() const {
 
     res->add_input(std::move(inp));
 
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_moe_mask(int il) const {
+    const auto & rows = *llm_moe_mask();
+    const int64_t n_expert = std::max<int64_t>(hparams.n_expert, (int64_t) rows[il].size());
+    std::vector<float> bias(n_expert, -INFINITY);
+    for (size_t e = 0; e < rows[il].size(); ++e) {
+        bias[e] = rows[il][e];
+    }
+    auto inp = std::make_unique<llm_graph_input_moe_mask>(std::move(bias));
+    inp->mask = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_expert);
+    ggml_set_input(inp->mask);
+    cb(inp->mask, "inp_moe_mask", -1);
+    ggml_tensor * cur = inp->mask;
+    res->add_input(std::move(inp));
     return cur;
 }
 

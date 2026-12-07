@@ -283,6 +283,23 @@ public:
     const int64_t n_expert;
 };
 
+// diagnostic/A-B (env LLAMA_MOE_MASK=<file>): a per-block bias on the router logits, 0 for the kept
+// experts and -inf for the removed ones, so the top-k is taken over the kept experts only and the
+// weights renormalize over them - exactly the routing of a model pruned to the kept set.
+// file: one line per block with the kept expert ids (qwen4-moe-report.py --out-mask)
+class llm_graph_input_moe_mask : public llm_graph_input_i {
+public:
+    ggml_tensor * mask = nullptr;   // F32 [n_expert]
+    std::vector<float> data;
+
+    llm_graph_input_moe_mask(std::vector<float> && bias) : data(std::move(bias)) {}
+    ~llm_graph_input_moe_mask() override = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+};
+
+bool llm_moe_mask_enabled();
+
 // max number of spans pooled in one ubatch
 #define LLAMA_MAX_POOL_SPANS 64
 
@@ -1362,6 +1379,9 @@ struct llm_graph_context {
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
+
+    // diagnostic/A-B (env LLAMA_MOE_MASK): per-block router bias that removes experts from the top-k
+    ggml_tensor * build_inp_moe_mask(int il) const;
 
     ggml_tensor * build_inp_cross_embd() const;
     ggml_tensor * build_inp_pos_bucket_enc() const;

@@ -3207,6 +3207,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 4u*model.hparams.n_layer_all;
     }
 
+    // the MoE mask adds one add (plus its input) per MoE block
+    if (llm_moe_mask_enabled()) {
+        res += 4u*model.hparams.n_layer_all;
+    }
+
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
