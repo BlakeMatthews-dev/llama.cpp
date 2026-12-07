@@ -193,6 +193,7 @@ struct moe_hist_state {
     std::ofstream         trace;
     uint32_t              trace_every    = 16;
     uint64_t              trace_count     = 0;
+    std::vector<char>     rec;
 
     void init(const char * path_, int n_layer_, int n_expert_, int n_expert_used_) {
         if (enabled) {
@@ -345,14 +346,18 @@ struct moe_hist_state {
                     continue;
                 }
                 const uint64_t seq = tokens - n_tokens + t;
-                uint16_t nb = (uint16_t) items.size(), kk = (uint16_t) n_expert_used;
-                trace.write((const char *) &seq, sizeof(seq));
-                trace.write((const char *) &nb, sizeof(nb));
-                trace.write((const char *) &kk, sizeof(kk));
+                const uint16_t nb = (uint16_t) items.size(), kk = (uint16_t) n_expert_used;
+                // one write per record: a partial record would desync every later one
+                rec.assign(12, 0);
+                memcpy(rec.data(), &seq, sizeof(seq));
+                memcpy(rec.data() + 8, &nb, sizeof(nb));
+                memcpy(rec.data() + 10, &kk, sizeof(kk));
                 for (size_t oi : order) {
                     const int64_t k = items[oi].ids->ne[0];
-                    trace.write(reinterpret_cast<const char *>(ids_items[oi].data() + t * k), k * sizeof(int32_t));
+                    const char * src = reinterpret_cast<const char *>(ids_items[oi].data() + t * k);
+                    rec.insert(rec.end(), src, src + k * sizeof(int32_t));
                 }
+                trace.write(rec.data(), rec.size());
             }
             trace.flush();
         }
