@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1846,6 +1847,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_stream       (params.moe_stream),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2669,8 +2671,70 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
-    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    // streaming experts (env LLAMA_STREAM_EXPERTS): large ubatches compute the host-resident experts
+    // on the device from staging buffers refilled per layer by the fill schedule (see
+    // llama_moe_streamer::sched_eval_callback). the router, the shared expert and the biases are not
+    // affected, and smaller ubatches keep the MoE cache path. only the layer's own plain expert tensors
+    // are streamed: the weight and input scales, the LoRAs and the Hadamard rotations key on the tensor,
+    // which the staged view replaces.
+    bool streamed = false;
+    if (moe_stream != nullptr) {
+        if (const llama_moe_stream_tensors * stream = moe_stream->get_staged(il, n_tokens)) {
+            // the callers pass the layer's own tensors, which the staged views take the place of;
+            // a graph that passes other tensors of the same layer is not streamed
+            const llama_layer & ml = model.layers[il];
+            const bool own = (gate_up_exps != nullptr ? gate_up_exps == ml.ffn_gate_up_exps
+                                                       : (gate_exps == ml.ffn_gate_exps && up_exps == ml.ffn_up_exps)) &&
+                             down_exps == ml.ffn_down_exps;
+            // the staged views must not drop a per-tensor scale or a Hadamard rotation of the experts
+            bool plain = true;
+            for (ggml_tensor * w : { gate_up_exps, gate_exps, up_exps, down_exps }) {
+                plain = plain && (w == nullptr ||
+                    (get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr &&
+                     (hdmd == nullptr || hdmd->rot.count(w) == 0)));
+                if (!plain) {
+                    break;
+                }
+            }
+            // ... nor an expert LoRA, which looks the weight up by tensor
+            if (plain && !loras->empty()) {
+                for (ggml_tensor * w : { gate_up_exps, gate_exps, up_exps, down_exps }) {
+                    for (const auto & lora : *loras) {
+                        if (w != nullptr && lora.first->get_weight(w) != nullptr) {
+                            plain = false;
+                            break;
+                        }
+                    }
+                    if (!plain) {
+                        break;
+                    }
+                }
+            }
+            // the staged layout of the layer must match the call: merged gate_up, or separate gate and up
+            const bool fits = (gate_up_exps != nullptr) == (stream->gate_up != nullptr);
+            if (own && plain && fits) {
+                gate_up_exps = stream->gate_up;
+                gate_exps    = stream->gate;
+                up_exps      = stream->up;
+                down_exps    = stream->down;
+                streamed = true;
+
+                // the marker stops the scheduler right before the expert matmuls of the layer: the
+                // nodes before it, including the MoE of the previous layer, have completed (the
+                // scheduler synchronizes the backend of each node group), so the fill schedule can
+                // wait for this layer's copy and prefetch layer il + n_buffers - 1 into the buffer
+                // that the previous layer just released
+                ggml_tensor * marker = ggml_cont(ctx0, ggml_view_1d(ctx0, selected_experts, 1, 0));
+                ggml_format_name(marker, "%s%d", llama_moe_streamer::marker_prefix, il);
+                // note: no cb() call, it would rename the marker and hide it from the callback
+                ggml_build_forward_expand(gf, marker);
+            }
+        }
+    }
+
+    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup);
+    // a streamed layer reads its experts from the staging buffer instead
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || streamed ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

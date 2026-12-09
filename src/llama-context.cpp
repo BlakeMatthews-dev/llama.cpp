@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -858,6 +859,33 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        if (cparams.pipeline_parallel && llama_moe_stream_config::from_env().n_buffers > 0) {
+            LLAMA_LOG_WARN("%s: streaming experts (LLAMA_STREAM_EXPERTS) is not supported with pipeline parallelism, it is disabled\n", __func__);
+        } else if (const llama_moe_stream_config stream_cfg = llama_moe_stream_config::from_env(); stream_cfg.n_buffers > 0) {
+            // streaming experts: large ubatches compute the host-resident MoE experts on the device,
+            // from staging buffers refilled per layer (see llama_moe_streamer). the staging buffers
+            // come out of the MoE cache budget: the cache is shrunk by the staging bytes, so that the
+            // total device memory of the MoE paths stays within --moe-cache-mib
+            moe_stream = std::make_unique<llama_moe_streamer>(model, backend_ptrs, backend_buft, stream_cfg);
+            if (moe_stream->enabled()) {
+                const size_t staging = moe_stream->staging_bytes();
+                if (cparams.moe_cache_size > 0) {
+                    if (staging >= cparams.moe_cache_size) {
+                        LLAMA_LOG_WARN("%s: the %.2f MiB of streaming staging do not fit in the %.2f MiB MoE cache budget, the cache is disabled\n",
+                                __func__, staging/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0);
+                        cparams.moe_cache_size = 0;
+                    } else {
+                        LLAMA_LOG_INFO("%s: MoE cache budget reduced by the %.2f MiB of streaming staging: %.2f MiB -> %.2f MiB\n",
+                                __func__, staging/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0,
+                                (cparams.moe_cache_size - staging)/1024.0/1024.0);
+                        cparams.moe_cache_size -= staging;
+                    }
+                }
+            } else {
+                moe_stream.reset();
+            }
+        }
+
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
@@ -1029,6 +1057,11 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    if (moe_stream) {
+        // the markers that build_moe_ffn inserts before the expert matmuls of the streamed layers
+        // drive the fill schedule of the staging buffers (see llama_moe_streamer)
+        ggml_backend_sched_set_eval_callback(sched.get(), llama_moe_streamer::sched_eval_callback, moe_stream.get());
+    }
 
     sched_params_cur = params;
 }
@@ -2109,7 +2142,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        // with streaming experts (LLAMA_STREAM_EXPERTS) the fill schedule drives the eval callback
+        // from the markers that build_moe_ffn inserts, and a user eval callback is not used
+        ggml_backend_sched_set_eval_callback(sched.get(),
+                moe_stream ? llama_moe_streamer::sched_eval_callback : cparams.cb_eval,
+                moe_stream ? (void *) moe_stream.get()               : cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3396,6 +3433,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_stream  =*/ moe_stream.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4478,6 +4516,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     }
     if (moe_cache) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
+    if (moe_stream) {
+        for (const auto & [buft, size] : moe_stream->memory_breakdown()) {
             ret[buft].context += size;
         }
     }

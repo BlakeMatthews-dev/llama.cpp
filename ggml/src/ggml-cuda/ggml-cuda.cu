@@ -3108,6 +3108,27 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
+        // [TAG_MOE_STREAM_CUDA_GRAPHS]
+        // the staged MoE experts of llama.cpp's LLAMA_STREAM_EXPERTS are refilled between evaluations
+        // from outside the graph, a captured graph would replay stale weights. the staged tensors are
+        // named "moe_stream.<slot>.<name>" and the markers "moe_stream_marker-<layer>" (see
+        // llama-moe-stream.cpp, keep the prefixes in sync)
+        if (strncmp(node->name, "moe_stream_marker-", 18) == 0) {
+            use_cuda_graph = false;
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to a streamed MoE marker node\n", __func__);
+            }
+        }
+        for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr; ++s) {
+            if (strncmp(node->src[s]->name, "moe_stream.", 11) == 0) {
+                use_cuda_graph = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to the streamed MoE experts of '%s'\n", __func__, node->name);
+                }
+                break;
+            }
+        }
+
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
