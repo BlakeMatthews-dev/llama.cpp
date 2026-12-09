@@ -25,22 +25,26 @@ struct llama_moe_stream_tensors {
 //   LLAMA_STREAM_MIN_TOKENS=<t>    stream only ubatches of at least t tokens (default 256); smaller
 //                                  ubatches keep the MoE cache path (--moe-cache-mib) or the host
 //                                  experts, as today
-//   LLAMA_STREAM_STAGING_MIB=<m>   per-staging-buffer budget override; must cover the largest layer's
-//                                  expert tensors, which is also the default
+//   LLAMA_STREAM_STAGING_MIB=<m>   per-staging-buffer budget override; must cover the layouts of one
+//                                  layer's experts, which is also the default
+//   LLAMA_STREAM_RING=<n>          host ring slots in flight (default 4): the copy worker memcpys a
+//                                  layer's experts into a free slot and queues the async H2D from it,
+//                                  so the host copy, the H2D and the GPU compute overlap
+//   LLAMA_STREAM_PIN_MIB=<m>       pinned budget for the ring (default 0 = the whole ring). large
+//                                  pinned allocations degrade WSL2, the slots past the budget are
+//                                  plain host memory whose H2D the driver stages
 //   LLAMA_STREAM_BACKEND=cpu       staging buffers on the CPU with memcpy copies, to validate the fill
 //                                  schedule and the tensor aliasing without a GPU (mechanism test;
 //                                  requires a context without a GPU backend, mixed CPU staging with GPU
 //                                  compute is not supported)
-//   LLAMA_STREAM_PIN_MIB=<m>       budget for the pinned host copies of the experts (default 4096 MiB,
-//                                  0 copies from the model tensors instead). large pinned allocations
-//                                  degrade WSL2, so only the first layers are pinned
 //
 // when streaming is on, the MoE cache budget is reduced by the staging bytes (see llama_context).
 struct llama_moe_stream_config {
     int32_t n_buffers   = 0;
+    int32_t n_ring      = 4;
     int64_t min_tokens  = 256;
     int64_t staging_mib = 0;
-    int64_t pin_mib     = 4096;
+    int64_t pin_mib     = 0;
     bool    cpu_backend = false;
 
     static llama_moe_stream_config from_env();
@@ -50,11 +54,14 @@ struct llama_moe_stream_config {
 // layer, so the expert matmuls of large ubatches run on the device instead of the CPU
 //
 // the graph builder (llm_graph_context::build_moe_ffn) references per-layer views of the staging
-// buffers in place of the host experts, and inserts a marker node before the expert matmuls. the
-// scheduler eval callback (sched_eval_callback) drives the fill schedule from the markers: when the
-// marker of layer il is reached, the copy of il's experts has been issued n_buffers - 1 layers ago
-// and has overlapped the compute since, the callback waits for it and prefetches layer
-// il + n_buffers - 1 into the buffer that the compute of layer il - 1 has just released.
+// buffers in place of the host experts, and inserts a marker node before the expert matmuls. a
+// dedicated worker thread runs ahead of the markers: it copies each layer's experts from the model
+// data into a free pinned ring slot and queues the async H2D from the slot into the staging buffer
+// of the layer. the scheduler eval callback (sched_eval_callback) drives the schedule from the
+// markers: at the marker of layer il the compute of layer il - 1 has completed, the callback waits
+// for the H2D event of il's copy (issued ahead by the worker) and lets the worker fill ahead, into
+// the staging slot that the compute of il - 1 just released. the host memcpys, the H2D copies and
+// the GPU compute all overlap.
 class llama_moe_streamer {
 public:
     // backends and bufts are the backends of the context and their buffer types, in the same order

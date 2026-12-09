@@ -8,9 +8,12 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -51,6 +54,9 @@ llama_moe_stream_config llama_moe_stream_config::from_env() {
     if (stream_env_int("LLAMA_STREAM_EXPERTS", v)) {
         cfg.n_buffers = (int32_t) std::min(std::max(v, (int64_t) 1), (int64_t) 8);
     }
+    if (stream_env_int("LLAMA_STREAM_RING", v)) {
+        cfg.n_ring = (int32_t) std::min(std::max(v, (int64_t) 1), (int64_t) 16);
+    }
     if (stream_env_int("LLAMA_STREAM_MIN_TOKENS", v)) {
         cfg.min_tokens = std::max(v, (int64_t) 0);
     }
@@ -82,7 +88,24 @@ struct llama_moe_streamer::impl {
         llama_moe_stream_tensors tensors; // views of the banks of slot il % n_buffers
         std::vector<ggml_tensor *> experts; // the layer's own expert tensors, in the order of the banks
         std::vector<ggml_tensor *> views;   // the same views in the order of the experts
-        std::vector<const uint8_t *> src;   // host source of each view (pinned copy, or the model data in cpu mode)
+        std::vector<size_t> off;            // per-expert offsets into a ring slot
+    };
+
+    // a ring slot: pinned (or plain) host memory holding one layer's experts while they are copied to
+    // the staging buffer. the slot is written by the worker (a host memcpy from the model data) and
+    // read by the H2D copy, so a slot is reused only after the H2D that reads it has completed
+    struct ring_slot {
+        uint8_t * data = nullptr;
+        bool pinned = false;
+        ggml_backend_event_t event = nullptr; // the H2D reading this slot (cuda mode)
+        bool issued = false;                  // an H2D from this slot is in flight
+    };
+
+    // the fill state of a layer: the generation (graph evaluation) of the latest queued H2D
+    struct fill_state {
+        int64_t gen = -1;
+        bool issued = false; // the H2D is queued and its event recorded (cuda), or the copy completed (cpu)
+        ggml_backend_event_t event = nullptr;
     };
 
     llama_moe_stream_config cfg;
@@ -92,6 +115,7 @@ struct llama_moe_streamer::impl {
 
     size_t n_layer = 0;
     int32_t n_buffers = 0;
+    int32_t n_ring = 0;
     size_t n_streamed = 0;
 
     ggml_backend_t backend = nullptr;   // the device that computes the streamed matmuls (cuda mode)
@@ -106,85 +130,158 @@ struct llama_moe_streamer::impl {
     ggml_backend_buffer_ptr buf;      // the staging buffer
     size_t buf_size = 0;
 
-    // pinned host copies of the expert tensors of each streamed layer (cuda mode), one buffer per layer
-    std::vector<ggml_backend_buffer_ptr> host;
-    size_t host_bytes = 0;
+    // the pinned ring (cuda mode; plain host memory in cpu mode), and the buffers that own it
+    std::vector<ring_slot> ring; // [n_ring]
+    std::vector<ggml_backend_buffer_ptr> ring_bufs;
+    size_t ring_slot_bytes = 0;
+    size_t ring_pinned = 0;
 
-    // one backend with its own stream per staging buffer: the copy of layer il goes on stream il % n_buffers,
-    // so waiting for that stream only waits for that copy (the prefetched copy of il + n_buffers - 1 runs
-    // on the other streams)
-    std::vector<ggml_backend_t> copy_backends;
+    // cuda mode: one backend with its own stream for all the H2D copies, the events are recorded on it
+    ggml_backend_t copy_backend = nullptr;
 
-    // fill schedule state, driven by the markers of the current graph evaluation
+    // the fill worker: ahead of the fill schedule, copies the experts of the next layers into free ring
+    // slots and queues the async H2D to the staging buffers. the eval callback only waits for the H2D
+    // event of the layer it needs, so the host memcpys and the H2D copies overlap the GPU compute.
+    std::thread worker_thread;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop_worker = false;
+    int64_t gen = 0;            // the current graph evaluation generation
+    int64_t worker_pos = 0;     // the next layer to claim, per generation
+    int64_t fill_seq = 0;       // the number of fills issued; a fill uses the ring slot fill_seq % n_ring
+    int64_t allowed_upto = 0;   // the worker may fill layers < allowed_upto (the staging bound)
     int64_t last_marker = -1;
-    int64_t issued_upto = 0; // the next layer whose copy has not been issued yet
+    std::vector<fill_state> filled; // [n_layer]
 
     // stats
-    size_t n_copies = 0;
+    size_t n_fills = 0;
     size_t bytes_copied = 0;
+    size_t bytes_mem = 0;
+    int64_t t_memcpy_us = 0;
     int64_t t_wait_us = 0;
     double h2d_gib_s = 0.0;
+    double mem_gib_s = 0.0;
 
     ~impl() {
-        for (ggml_backend_t b : copy_backends) {
-            ggml_backend_free(b);
-        }
-        if (n_copies > 0) {
-            LLAMA_LOG_INFO("%s: streaming experts: %zu layer fills, %.2f GiB copied, %.1f ms spent waiting for the copies\n",
-                __func__, n_copies, bytes_copied/1024.0/1024.0/1024.0, t_wait_us/1000.0);
-        }
-    }
-
-    void sync_copy(int64_t il) {
-        const int64_t t0 = ggml_time_us();
-        ggml_backend_synchronize(copy_backends[il % n_buffers]);
-        t_wait_us += ggml_time_us() - t0;
-    }
-
-    // copy the experts of layer il into its staging slot, on the stream il % n_buffers
-    void issue_copy(int64_t il) {
-        layer & l = layers[il];
-        const int32_t slot = il % n_buffers;
-        for (size_t k = 0; k < l.views.size(); ++k) {
-            const size_t size = ggml_nbytes(l.views[k]);
-            if (cpu_mode) {
-                std::memcpy(l.views[k]->data, l.src[k], size);
-            } else {
-                ggml_backend_tensor_set_async(copy_backends[slot], l.views[k], l.src[k], 0, size);
+        if (worker_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop_worker = true;
             }
-            n_copies++;
-            bytes_copied += size;
+            cv.notify_all();
+            worker_thread.join();
+        }
+        for (auto & f : filled) {
+            if (f.event != nullptr) {
+                ggml_backend_event_free(f.event);
+            }
+        }
+        if (copy_backend != nullptr) {
+            ggml_backend_free(copy_backend);
+        }
+        for (auto & slot : ring) {
+            if (slot.data != nullptr && !slot.pinned) {
+                free(slot.data);
+            }
+        }
+        if (n_fills > 0) {
+            LLAMA_LOG_INFO("%s: streaming experts: %zu layer fills, %.2f GiB copied, %.1f ms of host memcpys, %.1f ms spent waiting for the copies\n",
+                __func__, n_fills, bytes_copied/1024.0/1024.0/1024.0, t_memcpy_us/1000.0, t_wait_us/1000.0);
+        }
+    }
+
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            if (stop_worker) {
+                break;
+            }
+            if (worker_pos >= (int64_t) n_layer || worker_pos >= allowed_upto) {
+                cv.wait(lk);
+                continue;
+            }
+
+            // claim the next layer of the current generation, and its ring slot
+            const int64_t k = worker_pos;
+            const int64_t kgen = gen;
+            const int32_t ig = layers[k].ig;
+            const int64_t seq = fill_seq++;
+            const int32_t r = (int32_t) (seq % n_ring);
+            worker_pos++;
+            filled[k].gen = kgen;
+            filled[k].issued = false;
+            lk.unlock();
+
+            // wait for the ring slot: the H2D that reads it must have completed. in cpu mode the copy
+            // from the slot completed when it was issued (ring slots are never marked in flight)
+            if (ring[r].issued) {
+                ggml_backend_event_synchronize(ring[r].event);
+                ring[r].issued = false;
+            }
+
+            // copy the experts of the layer into the ring slot, from the model data
+            {
+                const int64_t t0 = ggml_time_us();
+                for (size_t j = 0; j < layers[k].experts.size(); ++j) {
+                    std::memcpy(ring[r].data + layers[k].off[j], layers[k].experts[j]->data, ggml_nbytes(layers[k].experts[j]));
+                }
+                t_memcpy_us += ggml_time_us() - t0;
+                bytes_mem += groups[ig].expert_bytes;
+            }
+
+            // queue the async H2D from the pinned slot to the staging banks (cuda mode), or copy to the
+            // staging buffer (cpu mode, the copy is synchronous)
+            if (cpu_mode) {
+                for (size_t j = 0; j < layers[k].views.size(); ++j) {
+                    std::memcpy(layers[k].views[j]->data, ring[r].data + layers[k].off[j], ggml_nbytes(layers[k].views[j]));
+                }
+            } else {
+                for (size_t j = 0; j < layers[k].views.size(); ++j) {
+                    ggml_backend_tensor_set_async(copy_backend, layers[k].views[j], ring[r].data + layers[k].off[j], 0, ggml_nbytes(layers[k].views[j]));
+                }
+                ggml_backend_event_record(filled[k].event, copy_backend);
+            }
+            n_fills++;
+            bytes_copied += groups[ig].expert_bytes;
+
+            lk.lock();
+            filled[k].issued = true;
+            if (!cpu_mode) {
+                ring[r].event = filled[k].event;
+                ring[r].issued = true;
+            }
+            cv.notify_all();
         }
     }
 
     // the fill schedule, called when the scheduler reaches the marker of layer il
     void on_marker(int64_t il) {
-        // markers fire in graph order, so a smaller layer index starts a new graph evaluation:
-        // reset the schedule and wait for the outstanding prefetches of the previous evaluation
+        std::unique_lock<std::mutex> lk(mu);
+        // markers fire in graph order, so a smaller layer index starts a new graph evaluation: the GPU
+        // is idle between evaluations, all the staging slots are free, the fill schedule restarts
         if (il < last_marker) {
-            for (ggml_backend_t b : copy_backends) {
-                ggml_backend_synchronize(b);
-            }
-            issued_upto = 0;
+            gen++;
+            worker_pos = 0;
+            allowed_upto = n_buffers;
+            cv.notify_all();
         }
         last_marker = il;
+        // the compute of layer il - 1 has completed at the marker, so the staging slot of layer
+        // il + n_buffers - 1 is free: the worker may fill up to it (the prefetch distance)
+        allowed_upto = std::max(allowed_upto, il + n_buffers);
+        cv.notify_all();
 
-        // issue the copies up to the prefetch distance: normally just layer il + n_buffers - 1, whose
-        // slot was released when the compute of layer il - 1 completed before this marker. at the start
-        // of an evaluation the first n_buffers - 1 layers are issued together.
-        const int64_t upto = std::min(il + n_buffers - 1, (int64_t) n_layer - 1);
-        for (int64_t k = issued_upto; k <= upto; ++k) {
-            if (layers[k].ok) {
-                issue_copy(k);
-            }
+        // wait for the copy of the layer: the worker queues it ahead of the markers, the event covers
+        // the H2D (in cpu mode the copy completed when the worker issued it)
+        while (filled[il].gen != gen || !filled[il].issued) {
+            cv.wait(lk);
         }
-        issued_upto = std::max(issued_upto, upto + 1);
+        lk.unlock();
 
-        // wait for the copy of layer il: it was issued n_buffers - 1 markers ago and has overlapped
-        // the compute since; the stream holds at most that copy (the next copy on it is the prefetch
-        // of layer il + n_buffers, issued at the next marker)
         if (!cpu_mode) {
-            sync_copy(il);
+            const int64_t t0 = ggml_time_us();
+            ggml_backend_event_synchronize(filled[il].event);
+            t_wait_us += ggml_time_us() - t0;
         }
     }
 };
@@ -195,7 +292,10 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
     d.cfg = cfg;
     d.n_layer = model.layers.size();
     d.n_buffers = std::min(std::max(cfg.n_buffers, (int32_t) 1), (int32_t) 8);
+    d.n_ring = std::min(std::max(cfg.n_ring, (int32_t) 1), (int32_t) 16);
+    d.n_ring = std::max(d.n_ring, d.n_buffers); // the ring should cover at least the staging buffers
     d.layers.resize(d.n_layer);
+    d.filled.resize(d.n_layer);
 
     if (model.no_alloc()) {
         // with no_alloc the staging buffer would be a dummy; the sizes are not measured either
@@ -275,7 +375,12 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
         d.layers[il].ig = ig;
         d.layers[il].experts = experts;
         d.layers[il].views.resize(experts.size());
-        d.layers[il].src.resize(experts.size());
+        d.layers[il].off.resize(experts.size());
+        size_t off = 0;
+        for (size_t j = 0; j < experts.size(); ++j) {
+            d.layers[il].off[j] = off;
+            off += ggml_nbytes(experts[j]);
+        }
         d.n_streamed++;
     }
     if (d.n_streamed == 0) {
@@ -356,7 +461,6 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
                 d.layers[il].tensors.down = view;
             }
             d.layers[il].views[k] = view;
-            d.layers[il].src[k] = (const uint8_t *) t->data;
         }
     }
 
@@ -367,73 +471,68 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
     // as weights, the ops that read the banks run on the staging device
     ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+    // the ring: one slot per in-flight layer, pinned for the async H2D copies. the pinned budget is
+    // the ring size by default (LLAMA_STREAM_PIN_MIB=0), the slots past the budget are plain host
+    // memory whose H2D copies the driver stages (slower, but the worker thread absorbs the blocking)
+    d.ring_slot_bytes = slot_bytes;
+    {
+        size_t pin_left = cfg.pin_mib > 0 ? (size_t) cfg.pin_mib*1024*1024 : (size_t) d.n_ring*slot_bytes;
+        for (int32_t r = 0; r < d.n_ring; ++r) {
+            impl::ring_slot & slot = d.ring.emplace_back();
+            if (!d.cpu_mode && pin_left >= slot_bytes) {
+                // the CUDA host buffer type pins with cudaHostAlloc; its silent fallback to pageable
+                // memory cannot be told apart from the buffer, the bandwidth measured below reports
+                ggml_backend_buffer_ptr h(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), slot_bytes));
+                if (h) {
+                    slot.data = (uint8_t *) ggml_backend_buffer_get_base(h.get());
+                    slot.pinned = true;
+                    pin_left -= slot_bytes;
+                    d.ring_pinned += slot_bytes;
+                    d.ring_bufs.push_back(std::move(h));
+                    continue;
+                }
+                LLAMA_LOG_WARN("%s: failed to allocate the %.2f MiB pinned ring slot %d, it uses plain host memory\n",
+                    __func__, slot_bytes/1024.0/1024.0, r);
+            }
+            void * mem = nullptr;
+            if (posix_memalign(&mem, 64, slot_bytes) != 0 || mem == nullptr) {
+                LLAMA_LOG_WARN("%s: failed to allocate the %.2f MiB ring slot %d, streaming experts is disabled\n",
+                    __func__, slot_bytes/1024.0/1024.0, r);
+                return;
+            }
+            slot.data = (uint8_t *) mem;
+        }
+    }
+
     if (d.cpu_mode) {
-        // the copies read the model tensors directly (host memory)
-        LLAMA_LOG_INFO("%s: streaming experts on the CPU: %zu layers in %zu layout group(s), %d buffer%s of %.2f MiB (%s backend)\n",
-            __func__, d.n_streamed, d.groups.size(), d.n_buffers, d.n_buffers > 1 ? "s" : "", slot_bytes/1024.0/1024.0, "CPU");
+        // the copies read the model tensors through the ring, with memcpy copies into the staging
+        LLAMA_LOG_INFO("%s: streaming experts on the CPU: %zu layers in %zu layout group(s), %d staging buffer%s of %.2f MiB, ring of %d, (%s backend)\n",
+            __func__, d.n_streamed, d.groups.size(), d.n_buffers, d.n_buffers > 1 ? "s" : "", slot_bytes/1024.0/1024.0, d.n_ring, "CPU");
+        d.allowed_upto = d.n_buffers; // prefill the first buffers while the graph is built
+        d.worker_thread = std::thread(&impl::worker_loop, &d);
         d.ok = true;
         return;
     }
 
-    // a backend with its own stream per staging buffer, for copies that overlap the compute
-    for (int32_t s = 0; s < d.n_buffers; ++s) {
-        ggml_backend_t b = ggml_backend_dev_init(d.dev, nullptr);
-        if (b == nullptr) {
-            LLAMA_LOG_WARN("%s: failed to create the copy stream %d, streaming experts is disabled\n", __func__, s);
-            return;
-        }
-        d.copy_backends.push_back(b);
+    // one backend with its own stream for the H2D copies: the events recorded on it let the markers
+    // wait for one layer's copy only, and the copies do not contend with the compute stream
+    d.copy_backend = ggml_backend_dev_init(d.dev, nullptr);
+    if (d.copy_backend == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to create the copy stream, streaming experts is disabled\n", __func__);
+        return;
     }
-
-    // the pinned host copies of the experts, one buffer per layer: the CUDA host buffer type pins the
-    // memory with cudaHostAlloc; its silent fallback to pageable memory cannot be told apart from the
-    // buffer itself, the host->device bandwidth measured below reports the actual situation.
-    // only the first layers are pinned (LLAMA_STREAM_PIN_MIB): large pinned allocations degrade WSL2,
-    // the layers past the budget copy from the model tensors (pageable), like the MoE cache uploads
-    {
-        ggml_backend_buffer_type_t buft_host = ggml_backend_cuda_host_buffer_type();
-        size_t pin_left = (size_t) cfg.pin_mib*1024*1024;
-        size_t n_pinned = 0;
-        for (size_t il = 0; il < d.n_layer; ++il) {
-            if (!d.layers[il].ok) {
-                continue;
-            }
-            const size_t need = d.groups[d.layers[il].ig].expert_bytes;
-            if (pin_left < need) {
-                // the model data is the copy source of the unpinned layers
-                continue;
-            }
-            pin_left -= need;
-            n_pinned++;
-            ggml_backend_buffer_ptr h(ggml_backend_buft_alloc_buffer(buft_host, need));
-            if (!h) {
-                LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB of host memory for layer %zu, streaming experts is disabled\n",
-                    __func__, need/1024.0/1024.0, il);
+    for (size_t il = 0; il < d.n_layer; ++il) {
+        if (d.layers[il].ok) {
+            d.filled[il].event = ggml_backend_event_new(d.dev);
+            if (d.filled[il].event == nullptr) {
+                LLAMA_LOG_WARN("%s: failed to create the copy event of layer %zu, streaming experts is disabled\n", __func__, il);
                 return;
             }
-            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(h.get());
-            size_t off = 0;
-            for (size_t k = 0; k < d.layers[il].experts.size(); ++k) {
-                d.layers[il].src[k] = base + off;
-                off += ggml_nbytes(d.layers[il].experts[k]);
-            }
-            d.host.push_back(std::move(h));
-            d.host_bytes += need;
-        }
-        LLAMA_LOG_INFO("%s: pinned host copies of the experts: %.2f GiB\n", __func__, d.host_bytes/1024.0/1024.0/1024.0);
-    }
-    // the pinned copy of the experts: the model data read once, host to host
-    for (size_t il = 0; il < d.n_layer; ++il) {
-        if (!d.layers[il].ok) {
-            continue;
-        }
-        for (size_t k = 0; k < d.layers[il].experts.size(); ++k) {
-            ggml_backend_tensor_get(d.layers[il].experts[k], (void *) d.layers[il].src[k], 0, ggml_nbytes(d.layers[il].experts[k]));
         }
     }
 
-    // host->device bandwidth measurement through the streaming path itself: copy the first streamed
-    // layer a few times to its slot and time the copies
+    // measure the two legs of the copy pipeline through the real path: the host memcpy of the first
+    // streamed layer into a ring slot, and the async H2D of the slot into the staging buffer
     {
         const int64_t first = [&] {
             for (size_t il = 0; il < d.n_layer; ++il) {
@@ -444,19 +543,44 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
             return (int64_t) -1;
         }();
         const int reps = 3;
-        const int64_t t0 = ggml_time_us();
-        for (int r = 0; r < reps; ++r) {
-            d.issue_copy(first);
-            d.sync_copy(first);
-        }
-        const int64_t t1 = ggml_time_us();
-        if (t1 > t0) {
-            d.h2d_gib_s = (double) d.groups[d.layers[first].ig].expert_bytes*reps*1000000.0/(t1 - t0)/1024.0/1024.0/1024.0;
-            LLAMA_LOG_INFO("%s: host->device bandwidth of the expert copies: %.1f GiB/s\n", __func__, d.h2d_gib_s);
-            if (d.h2d_gib_s < 4.0) {
-                LLAMA_LOG_WARN("%s: host->device bandwidth is only %.1f GiB/s, the pinned host copy may have fallen back to pageable memory under WSL\n",
-                    __func__, d.h2d_gib_s);
+        const int64_t bytes = (int64_t) d.groups[d.layers[first].ig].expert_bytes;
+        int64_t t_mem = 0;
+        for (int rep = 0; rep < reps; ++rep) {
+            const int64_t t0 = ggml_time_us();
+            for (size_t j = 0; j < d.layers[first].experts.size(); ++j) {
+                std::memcpy(d.ring[0].data + d.layers[first].off[j], d.layers[first].experts[j]->data, ggml_nbytes(d.layers[first].experts[j]));
             }
+            t_mem += ggml_time_us() - t0;
+            for (size_t j = 0; j < d.layers[first].views.size(); ++j) {
+                ggml_backend_tensor_set_async(d.copy_backend, d.layers[first].views[j], d.ring[0].data + d.layers[first].off[j], 0, ggml_nbytes(d.layers[first].views[j]));
+            }
+            ggml_backend_event_record(d.filled[first].event, d.copy_backend);
+            ggml_backend_event_synchronize(d.filled[first].event);
+        }
+        if (t_mem > 0) {
+            d.mem_gib_s = (double) bytes*reps*1000000.0/t_mem/1024.0/1024.0/1024.0;
+        }
+        // one timing of the H2D alone: the memcpy above ran into a slot that is already pinned
+        {
+            const int64_t t0 = ggml_time_us();
+            for (int rep = 0; rep < reps; ++rep) {
+                for (size_t j = 0; j < d.layers[first].views.size(); ++j) {
+                    ggml_backend_tensor_set_async(d.copy_backend, d.layers[first].views[j], d.ring[0].data + d.layers[first].off[j], 0, ggml_nbytes(d.layers[first].views[j]));
+                }
+                ggml_backend_event_record(d.filled[first].event, d.copy_backend);
+                ggml_backend_event_synchronize(d.filled[first].event);
+            }
+            const int64_t t1 = ggml_time_us();
+            if (t1 > t0) {
+                d.h2d_gib_s = (double) bytes*reps*1000000.0/(t1 - t0)/1024.0/1024.0/1024.0;
+            }
+        }
+        LLAMA_LOG_INFO("%s: expert copy bandwidth: host->ring %.1f GiB/s, ring->staging (H2D) %.1f GiB/s (%zu pinned ring slot%s of %.2f GiB, %s)\n",
+            __func__, d.mem_gib_s, d.h2d_gib_s, d.n_ring, d.n_ring > 1 ? "s" : "", d.ring_pinned/1024.0/1024.0/1024.0,
+            d.ring_pinned == (size_t) d.n_ring*slot_bytes ? "all pinned" : "pin budget LLAMA_STREAM_PIN_MIB");
+        if (d.h2d_gib_s < 4.0) {
+            LLAMA_LOG_WARN("%s: host->device bandwidth is only %.1f GiB/s, the pinned ring slots may have fallen back to pageable memory under WSL\n",
+                __func__, d.h2d_gib_s);
         }
     }
 
@@ -467,6 +591,8 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
             __func__, ggml_backend_dev_name(d.dev), d.n_buffers, slot_bytes/1024.0/1024.0, d.buf_size/1024.0/1024.0, d.n_streamed, d.groups.size(), free/1024.0/1024.0/1024.0);
     }
 
+    d.allowed_upto = d.n_buffers; // prefill the first buffers while the graph is built
+    d.worker_thread = std::thread(&impl::worker_loop, &d);
     d.ok = true;
 }
 
@@ -514,8 +640,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_streamer::memory_breakdow
     if (pimpl->buf) {
         res[ggml_backend_buffer_get_type(pimpl->buf.get())] += pimpl->buf_size;
     }
-    for (const auto & h : pimpl->host) {
-        res[ggml_backend_buffer_get_type(h.get())] += ggml_backend_buffer_get_size(h.get());
+    for (const auto & b : pimpl->ring_bufs) {
+        res[ggml_backend_buffer_get_type(b.get())] += ggml_backend_buffer_get_size(b.get());
     }
     return res;
 }

@@ -2506,7 +2506,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // diagnostic/A-B: restrict the routing to the kept experts (LLAMA_MOE_MASK), see llm_graph_input_moe_mask
     if (llm_moe_mask_enabled() && probs_in == nullptr && selected_experts_in == nullptr && !cparams.moe_random_routing) {
         const auto & rows = *llm_moe_mask();
-        if (il >= 0 && (size_t) il < rows.size()) {
+        // a mask row longer than the expert count was made for a model with more experts (its ids reach
+        // past this model's): ignore it, the add would not broadcast. a row's length is 1 + its max id,
+        // so a row that fits lists only ids this model has
+        static const bool mask_row_overflow = [this]() {
+            for (const auto & row : *llm_moe_mask()) {
+                if (row.size() > (size_t) hparams.n_expert) {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        if (mask_row_overflow) {
+            static const bool warned = [this]() {
+                LLAMA_LOG_WARN("MoE mask: a row reaches past the %d experts of this model, the mask is ignored\n", hparams.n_expert);
+                return true;
+            }();
+            GGML_UNUSED(warned);
+        } else if (il >= 0 && (size_t) il < rows.size()) {
             logits = ggml_add(ctx0, logits, build_inp_moe_mask(il)); // [n_expert, n_tokens] + [n_expert]
             cb(logits, "ffn_moe_logits_masked", il);
         }
