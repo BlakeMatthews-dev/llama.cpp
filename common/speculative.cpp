@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <sstream>
+#include <cstdlib>
 #include <iomanip>
 #include <map>
 #include <random>
@@ -29,6 +31,75 @@
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+
+// env LLAMA_DRAFT_VOCAB=<file>: restrict draft sampling to the listed token ids (a retrained MTP
+// head can be trained over a smaller draft vocabulary). every other draft logit is biased to -inf
+// as a logit-bias stage of the draft sampler chains, built once here from the file; verification
+// samples the full target logits, so the output stays exact. the file lists one token id per line,
+// optionally under a "<tag> <n_vocab> <n_ids>" header line.
+static const std::vector<llama_logit_bias> * spec_draft_vocab_bias(const llama_model * model) {
+    static const std::vector<llama_logit_bias> bias = [model]() {
+        std::vector<llama_logit_bias> res;
+        const char * path = std::getenv("LLAMA_DRAFT_VOCAB");
+        if (path == nullptr || path[0] == '\0') {
+            return res;
+        }
+        std::ifstream f(path);
+        if (!f) {
+            SPC_WRN("LLAMA_DRAFT_VOCAB: cannot read %s, no draft vocabulary mask\n", path);
+            return res;
+        }
+        const int32_t n_vocab = (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(model));
+        std::vector<int32_t> ids;
+        int32_t file_vocab = n_vocab;
+        std::string line;
+        bool first = true;
+        while (std::getline(f, line)) {
+            std::istringstream ls(line);
+            if (first) {
+                first = false;
+                std::string tag;
+                int32_t v = -1, n = -1;
+                if (ls >> tag >> v >> n && tag.rfind("llama-mtp-vocab", 0) == 0) {
+                    file_vocab = v;
+                    continue;
+                }
+                ls.clear();
+                ls.str(line);
+            }
+            int32_t id;
+            if (ls >> id) {
+                ids.push_back(id);
+            }
+        }
+        if (file_vocab != n_vocab) {
+            SPC_WRN("LLAMA_DRAFT_VOCAB: %s is for a vocabulary of %d tokens but the model has %d, the mask is not applied\n",
+                path, file_vocab, n_vocab);
+            return res;
+        }
+        std::vector<char> kept(n_vocab, 0);
+        size_t n_kept = 0;
+        for (int32_t id : ids) {
+            if (id >= 0 && id < n_vocab && !kept[id]) {
+                kept[id] = 1;
+                n_kept++;
+            }
+        }
+        if (n_kept == 0) {
+            SPC_WRN("LLAMA_DRAFT_VOCAB: %s lists no usable token ids, the mask is not applied\n", path);
+            return res;
+        }
+        for (int32_t t = 0; t < n_vocab; ++t) {
+            if (!kept[t]) {
+                res.push_back({t, -INFINITY});
+            }
+        }
+        SPC_INF("LLAMA_DRAFT_VOCAB: draft sampling restricted to %zu of %d tokens (%d masked) from %s\n",
+            n_kept, n_vocab, n_vocab - (int32_t) n_kept, path);
+        return res;
+    }();
+    return &bias;
+}
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
@@ -65,6 +136,9 @@ static void spec_retune(
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
     sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    if (const auto * bias = spec_draft_vocab_bias(model); !bias->empty()) {
+        sparams.logit_bias = *bias;
+    }
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
 }
@@ -579,6 +653,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             sparams.no_perf  = false;
             sparams.top_k    = 10;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+            if (const auto * bias = spec_draft_vocab_bias(llama_get_model(ctx_dft)); !bias->empty()) {
+                sparams.logit_bias = *bias;
+            }
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
@@ -587,6 +664,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                if (const auto * bias = spec_draft_vocab_bias(llama_get_model(ctx_dft)); !bias->empty()) {
+                    // the mask goes in front, so the draft sampler never sees unlisted tokens
+                    llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(
+                        (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))),
+                        (int32_t) bias->size(), bias->data()));
+                }
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
@@ -1998,6 +2081,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             sparams.no_perf  = false;
             sparams.top_k    = 10;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+            if (const auto * bias = spec_draft_vocab_bias(llama_get_model(ctx_dft)); !bias->empty()) {
+                sparams.logit_bias = *bias;
+            }
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
@@ -2006,6 +2092,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                if (const auto * bias = spec_draft_vocab_bias(llama_get_model(ctx_dft)); !bias->empty()) {
+                    // the mask goes in front, so the draft sampler never sees unlisted tokens
+                    llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(
+                        (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))),
+                        (int32_t) bias->size(), bias->data()));
+                }
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
