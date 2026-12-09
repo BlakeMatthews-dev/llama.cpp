@@ -861,7 +861,10 @@ llama_context::llama_context(
 
         if (cparams.pipeline_parallel && llama_moe_stream_config::from_env().n_buffers > 0) {
             LLAMA_LOG_WARN("%s: streaming experts (LLAMA_STREAM_EXPERTS) is not supported with pipeline parallelism, it is disabled\n", __func__);
-        } else if (const llama_moe_stream_config stream_cfg = llama_moe_stream_config::from_env(); stream_cfg.n_buffers > 0) {
+        } else if (const llama_moe_stream_config stream_cfg = llama_moe_stream_config::from_env();
+                   stream_cfg.n_buffers > 0 && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            // the MTP draft context is skipped: it computes its single block with small ubatches and
+            // never streams, its streamer would only duplicate the staging and the ring
             // streaming experts: large ubatches compute the host-resident MoE experts on the device,
             // from staging buffers refilled per layer (see llama_moe_streamer). the staging buffers
             // come out of the MoE cache budget: the cache is shrunk by the staging bytes, so that the
