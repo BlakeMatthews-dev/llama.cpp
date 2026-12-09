@@ -663,6 +663,23 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
+// CUDA_ERROR_NOT_READY from cuMemSetAccess is transient under WSL2 when other streams are active
+// (the streaming experts copy worker issues H2D copies concurrently): retry a bounded number of
+// times before failing, instead of aborting the process
+static void ggml_cuda_mem_set_access_with_retry(CUdeviceptr ptr, size_t size, const CUmemAccessDesc * descs, size_t ndescs) {
+    CUresult res = CUDA_SUCCESS;
+    int tries = 0;
+    do {
+        res = cuMemSetAccess(ptr, size, descs, ndescs);
+        if (res == CUDA_ERROR_NOT_READY) {
+            usleep(1000);
+        }
+    } while (res == CUDA_ERROR_NOT_READY && ++tries < 1000);
+    if (res != CUDA_SUCCESS) {
+        CU_CHECK(res);
+    }
+}
+
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
@@ -778,14 +795,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+                ggml_cuda_mem_set_access_with_retry(start_ptr, reserve_size, access_descs.data(), access_descs.size());
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access.location.id = physical_device;
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
+                ggml_cuda_mem_set_access_with_retry(start_ptr, reserve_size, &access, 1);
             }
 
             // add to the pool

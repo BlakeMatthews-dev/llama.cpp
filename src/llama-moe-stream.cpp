@@ -196,6 +196,11 @@ struct llama_moe_streamer::impl {
             if (stop_worker) {
                 break;
             }
+            // the layers that do not stream have no markers and no fill state: skip them (their
+            // experts are not staged and their event is not created)
+            while (worker_pos < (int64_t) n_layer && !layers[worker_pos].ok) {
+                worker_pos++;
+            }
             if (worker_pos >= (int64_t) n_layer || worker_pos >= allowed_upto) {
                 cv.wait(lk);
                 continue;
