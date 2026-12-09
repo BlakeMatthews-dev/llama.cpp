@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -355,6 +358,47 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// experiment (env LLAMA_LOOP_LAYERS="12-27,32" [LLAMA_LOOP_T=1] [LLAMA_LOOP_ALPHA=1.0]): weight-shared "loop the
+// experts" probe. The listed layers re-run their MoE block on the refined hyper-connection residual (re-normed and
+// re-routed by build_hc_mix) without touching the DeltaNet state or the KV cache; extra passes are scaled by ALPHA.
+static bool moe_loop_extra_passes(int il, int n_layer, int & extra, float & alpha) {
+    static const std::vector<int8_t> flags = [n_layer]() {
+        std::vector<int8_t> f(n_layer > 0 ? n_layer : 0, 0);
+        const char * spec = std::getenv("LLAMA_LOOP_LAYERS");
+        const char * tenv = std::getenv("LLAMA_LOOP_T");
+        const int t = tenv ? std::max(1, std::atoi(tenv)) : 1;
+        if (spec && spec[0]) {
+            const std::string s(spec);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                const size_t comma = s.find(',', pos);
+                const std::string item = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                const size_t dash = item.find('-');
+                const int lo = std::atoi(item.c_str());
+                const int hi = dash == std::string::npos ? lo : std::atoi(item.c_str() + dash + 1);
+                for (int i = std::max(lo, 0); i <= std::min(hi, n_layer - 1); ++i) {
+                    f[i] = (int8_t) t;
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                pos = comma + 1;
+            }
+        }
+        return f;
+    }();
+    static const float a = []() {
+        const char * e = std::getenv("LLAMA_LOOP_ALPHA");
+        return e ? (float) std::atof(e) : 1.0f;
+    }();
+    if (il < 0 || il >= n_layer || flags.empty() || flags[il] == 0) {
+        return false;
+    }
+    extra = flags[il];
+    alpha = a;
+    return true;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
 llama_model_qwen4exp::graph::hc_mix
@@ -557,6 +601,26 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+
+        int loop_extra = 0;
+        float loop_alpha = 1.0f;
+        if (moe_loop_extra_passes(il, n_layer, loop_extra, loop_alpha)) {
+            for (int t = 0; t < loop_extra; ++t) {
+                hc_mix loop_mix = build_hc_mix(res_hc,
+                        model.layers[il].hc_ffn_norm,
+                        model.layers[il].hc_ffn_down,
+                        model.layers[il].hc_ffn_up,
+                        model.layers[il].hc_ffn_inject,
+                        model.layers[il].hc_ffn_down_inject,
+                        il);
+                ggml_tensor * loop_cur = build_layer_ffn(loop_mix.cur, il);
+                if (loop_alpha != 1.0f) {
+                    loop_cur = ggml_scale(ctx0, loop_cur, loop_alpha);
+                }
+                cb(loop_cur, "ffn_loop_out", il);
+                res_hc = build_hc_combine(res_hc, loop_cur, loop_mix.inject, il);
+            }
+        }
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
