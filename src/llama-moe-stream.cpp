@@ -4,7 +4,9 @@
 #include "llama-memory.h"
 #include "llama-model.h"
 
+#if defined(GGML_USE_CUDA)
 #include "ggml-cuda.h"
+#endif
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -484,6 +486,9 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
         size_t pin_left = cfg.pin_mib > 0 ? (size_t) cfg.pin_mib*1024*1024 : (size_t) d.n_ring*slot_bytes;
         for (int32_t r = 0; r < d.n_ring; ++r) {
             impl::ring_slot & slot = d.ring.emplace_back();
+#if defined(GGML_USE_CUDA)
+            // the pinned ring needs the CUDA host buffer type, which only exists in CUDA builds;
+            // CPU-only builds (and every slot past the budget) use plain host memory
             if (!d.cpu_mode && pin_left >= slot_bytes) {
                 // the CUDA host buffer type pins with cudaHostAlloc; its silent fallback to pageable
                 // memory cannot be told apart from the buffer, the bandwidth measured below reports
@@ -499,6 +504,7 @@ llama_moe_streamer::llama_moe_streamer(const llama_model & model, const std::vec
                 LLAMA_LOG_WARN("%s: failed to allocate the %.2f MiB pinned ring slot %d, it uses plain host memory\n",
                     __func__, slot_bytes/1024.0/1024.0, r);
             }
+#endif // GGML_USE_CUDA
             void * mem = nullptr;
             if (posix_memalign(&mem, 64, slot_bytes) != 0 || mem == nullptr) {
                 LLAMA_LOG_WARN("%s: failed to allocate the %.2f MiB ring slot %d, streaming experts is disabled\n",

@@ -27,6 +27,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -419,6 +420,154 @@ struct moe_hist_state {
 
 moe_hist_state g_moe_hist;
 
+// diagnostic: MoE routed-token input dump (env LLAMA_MOE_HESS=<dir>, optional
+// LLAMA_MOE_HESS_LAYERS="0,3,7" to restrict the layers): per MoE block, appends the block
+// input rows (fp16, [n_embd] per token, in token order) to <dir>/x-<il>.f16 and the raw
+// router selections ([n_expert_used, n_tokens] I32, the same token order) to
+// <dir>/ids-<il>.i32, so the per-expert input Hessians H_e = sum x x^T over the tokens routed
+// to e can be accumulated offline (routed-cone calibration, RQ-O30).  Like the histogram,
+// the MTP draft context, if any, appends its own block's inputs to the same files.
+// finish() writes <dir>/manifest.json with the shapes and token counts.
+struct moe_hess_state {
+    std::string dir;
+    int  n_layer  = 0;
+    int  n_expert = 0;
+    int  n_embd   = 0;
+    int  n_used   = 0;
+    bool enabled  = false;
+
+    std::mutex mu;
+    std::vector<char>                 want;      // per layer: dump or not
+    std::vector<std::unique_ptr<std::ofstream>> x;    // [n_layer]
+    std::vector<std::unique_ptr<std::ofstream>> ids;  // [n_layer]
+    std::vector<uint64_t>             tokens;    // per layer
+    std::vector<uint64_t>             records;   // per layer: recorded ubatches
+
+    void init(const char * dir_, int n_layer_, int n_expert_, int n_embd_, int n_used_) {
+        if (enabled) {
+            // the MTP draft is a second llama_context of the same model - it shares the dump of the main context
+            return;
+        }
+        dir = dir_;
+        n_layer  = std::max(n_layer_, 1);
+        n_expert = std::max(n_expert_, 1);
+        n_embd   = n_embd_;
+        n_used   = n_used_;
+        want.assign(n_layer, 1);
+        if (const char * l = std::getenv("LLAMA_MOE_HESS_LAYERS")) {
+            std::fill(want.begin(), want.end(), 0);
+            std::istringstream ls(l);
+            std::string item;
+            while (std::getline(ls, item, ',')) {
+                if (!item.empty()) {
+                    const int il = std::atoi(item.c_str());
+                    if (il >= 0 && il < n_layer) {
+                        want[il] = 1;
+                    } else {
+                        LLAMA_LOG_WARN("MoE Hessian: layer %d out of range (0..%d), ignored\n", il, n_layer - 1);
+                    }
+                }
+            }
+        }
+        x.resize(n_layer);
+        ids.resize(n_layer);
+        tokens.assign(n_layer, 0);
+        records.assign(n_layer, 0);
+        enabled = true;
+        LLAMA_LOG_INFO("%s: MoE routed-token input dump: %d blocks x %d experts (top-%d), n_embd %d -> %s\n",
+                __func__, n_layer, n_expert, n_used, n_embd, dir.c_str());
+    }
+
+    // caller holds mu
+    std::ofstream & open_locked(std::unique_ptr<std::ofstream> & slot, const std::string & path) {
+        if (!slot) {
+            slot = std::make_unique<std::ofstream>(path, std::ios::binary | std::ios::app);
+            if (!*slot) {
+                throw std::runtime_error(format("MoE Hessian dump: cannot write %s", path.c_str()));
+            }
+        }
+        return *slot;
+    }
+
+    void record(ggml_backend_sched_t sched, const std::vector<llm_graph_moe_inp> & items) {
+        // the graph is evaluated asynchronously - the read-back needs this evaluation's data
+        ggml_backend_sched_synchronize(sched);
+
+        std::lock_guard<std::mutex> lock(mu);
+
+        for (const auto & it : items) {
+            const int il = it.il;
+            if (il < 0 || il >= n_layer || !want[il] || it.inp == nullptr || it.ids == nullptr) {
+                continue;
+            }
+            if (it.inp->type != GGML_TYPE_F32 || it.ids->type != GGML_TYPE_I32) {
+                LLAMA_LOG_WARN("MoE Hessian dump: unexpected tensor types in block %d, skipped\n", il);
+                continue;
+            }
+
+            const int64_t n_tokens = it.ids->ne[1];
+            const size_t  n_x      = ggml_nbytes(it.inp);
+            const size_t  n_ids    = ggml_nbytes(it.ids);
+
+            std::vector<float>    xf(n_x / sizeof(float));
+            std::vector<int32_t>  idsv(n_ids / sizeof(int32_t));
+            ggml_backend_tensor_get(it.inp, xf.data(), 0, n_x);
+            ggml_backend_tensor_get(it.ids, idsv.data(), 0, n_ids);
+
+            // fp16 rows: the offline accumulation runs at fp16 input precision
+            std::vector<ggml_fp16_t> x16(n_x / sizeof(float));
+            ggml_fp32_to_fp16_row(xf.data(), x16.data(), (int64_t) x16.size());
+
+            std::ofstream & fx  = open_locked(x[il],  format("%s/x-%d.f16",  dir.c_str(), il));
+            std::ofstream & fid = open_locked(ids[il], format("%s/ids-%d.i32", dir.c_str(), il));
+
+            fx.write((const char *) x16.data(),  x16.size() * sizeof(ggml_fp16_t));
+            fid.write((const char *) idsv.data(), n_ids);
+            if (!fx || !fid) {
+                throw std::runtime_error(format("MoE Hessian dump: short write for block %d", il));
+            }
+
+            tokens[il]  += n_tokens;
+            records[il] += 1;
+        }
+    }
+
+    void finish() {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+
+        const std::string path = dir + "/manifest.json";
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            LLAMA_LOG_WARN("MoE Hessian dump: cannot write %s\n", path.c_str());
+            return;
+        }
+        f << "{\"format\":1,\"n_layer\":" << n_layer << ",\"n_expert\":" << n_expert
+          << ",\"n_embd\":" << n_embd << ",\"n_expert_used\":" << n_used << ",\"dir\":\"" << dir << "\",\"layers\":[";
+        for (int il = 0; il < n_layer; ++il) {
+            if (il) {
+                f << ',';
+            }
+            f << "{\"il\":" << il << ",\"dump\":" << (want[il] ? 1 : 0)
+              << ",\"tokens\":" << tokens[il] << ",\"records\":" << records[il] << "}";
+        }
+        f << "]}\n";
+        f.close();
+
+        uint64_t total = 0;
+        for (uint64_t t : tokens) {
+            total += t;
+        }
+        LLAMA_LOG_INFO("%s: MoE routed-token input dump finished: %llu tokens per block (fp16 x rows + i32 ids) -> %s\n",
+                __func__, (unsigned long long) total, dir.c_str());
+        enabled = false;
+    }
+};
+
+moe_hess_state g_moe_hess;
+
 } // namespace
 
 llama_context::llama_context(
@@ -655,6 +804,12 @@ llama_context::llama_context(
     // diagnostic: MoE router selection histogram, flushed as JSON for offline expert-pruning analysis
     if (const char * hist_path = std::getenv("LLAMA_MOE_HIST"); hist_path != nullptr && hist_path[0] != '\0' && hparams.n_expert > 0) {
         g_moe_hist.init(hist_path, hparams.n_layer() + hparams.n_layer_nextn, hparams.n_expert, hparams.n_expert_used());
+    }
+
+    // diagnostic: MoE routed-token input dump for the per-expert input Hessians (routed-cone
+    // calibration, RQ-O30); the dump directory must exist
+    if (const char * hess_dir = std::getenv("LLAMA_MOE_HESS"); hess_dir != nullptr && hess_dir[0] != '\0' && hparams.n_expert > 0) {
+        g_moe_hess.init(hess_dir, hparams.n_layer() + hparams.n_layer_nextn, hparams.n_expert, hparams.n_embd, hparams.n_expert_used());
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -918,6 +1073,7 @@ llama_context::~llama_context() {
     synchronize();
 
     g_moe_hist.finish();
+    g_moe_hess.finish();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -3495,12 +3651,20 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-    } else if (g_moe_hist.enabled) {
-        // diagnostic: the graph is evaluated asynchronously, the histogram read-back synchronizes it.
+    } else if (g_moe_hist.enabled || g_moe_hess.enabled) {
+        // diagnostic: the graph is evaluated asynchronously, the read-back synchronizes it.
         // the graph lives in one of the ping-pong results, see process_ubatch
         for (const auto & r : gf_res_prev) {
-            if (r && r->get_gf() == gf && !r->t_moe_hist.empty()) {
+            if (!r || r->get_gf() != gf) {
+                continue;
+            }
+            if (!r->t_moe_hist.empty()) {
                 g_moe_hist.record(sched.get(), r->t_moe_hist);
+            }
+            if (!r->t_moe_hess.empty()) {
+                g_moe_hess.record(sched.get(), r->t_moe_hess);
+            }
+            if (!r->t_moe_hist.empty() || !r->t_moe_hess.empty()) {
                 break;
             }
         }

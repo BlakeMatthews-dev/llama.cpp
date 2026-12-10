@@ -300,6 +300,21 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 };
 
+// per-expert importance tiers (qwen4exp): the remap tables of one MoE block, one I32 tensor
+// [1, n_expert] per tier whose row e holds the local id of global expert e in that tier, or
+// -1 when e is not in the tier (see build_moe_ffn_tiered).  The data is constant; set_input
+// refreshes it like the MoE mask input does.
+class llm_graph_input_tier_remap : public llm_graph_input_i {
+public:
+    ggml_tensor * remap[4] = { nullptr, nullptr, nullptr, nullptr };   // I32 [1, n_expert] per tier
+    std::vector<int32_t> data[4];                              // table[t][global_id] = local_id or -1
+
+    llm_graph_input_tier_remap() = default;
+    ~llm_graph_input_tier_remap() override = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+};
+
 bool llm_moe_mask_enabled();
 
 // max number of spans pooled in one ubatch
@@ -888,6 +903,21 @@ struct llm_graph_moe_hist {
 // true when LLAMA_MOE_HIST=<path> is set in the environment (read once)
 bool llm_moe_hist_enabled();
 
+//
+// diagnostic (env LLAMA_MOE_HESS=<dir>): per MoE block, the router selections (ids) and the MoE
+// input (inp) exported as graph outputs, so the per-expert input Hessians H_e = sum x x^T over
+// the tokens routed to e can be accumulated offline (routed-cone calibration, RQ-O30).  The ids
+// are the raw router ids before any tiering, and inp is the block input the router and every
+// expert of the block see ([n_embd, n_tokens] F32).
+struct llm_graph_moe_inp {
+    int          il;
+    ggml_tensor * inp;  // contiguous [n_embd, n_tokens] F32 output
+    ggml_tensor * ids;  // contiguous [n_expert_used, n_tokens] I32 output
+};
+
+// true when LLAMA_MOE_HESS=<dir> is set in the environment (read once)
+bool llm_moe_hess_enabled();
+
 // llm_graph_result
 //
 
@@ -1106,6 +1136,10 @@ public:
 
     // empty unless LLAMA_MOE_HIST is set: the raw router selections of each MoE block in this graph
     std::vector<llm_graph_moe_hist> t_moe_hist;
+
+    // empty unless LLAMA_MOE_HESS is set: per MoE block, the router ids and the MoE input
+    // (the routed-token data for the per-expert input Hessians, see llm_graph_moe_inp)
+    std::vector<llm_graph_moe_inp> t_moe_hess;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1359,6 +1393,34 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
+
+    // per-expert importance tiers (qwen4exp): build_moe_ffn for a layer whose experts are split
+    // into hot/mid/cold tier tensors.  The routing (softmax gating, top-k over all n_expert,
+    // the selected ids/probs and the weights) is computed exactly as build_moe_ffn does - the
+    // router is unchanged, so the histogram/mask hooks see the same selections - and then each
+    // tier runs its expert GEMMs on its own tensors with the selected ids mapped through the
+    // tier remap table (local ids, invalid slots clamped to 0 and zeroed by the weight mask).
+    // The three tier outputs are summed (each slot is nonzero in exactly one tier, the others
+    // add exact zeros), so the aggregate is bitwise the classic path for equal weights.
+    // Restrictions (the qwen4exp shape): separate gate/up tensors (not merged gate_up), no
+    // expert biases, no LoRA, no MoE cache / expert streaming, no external probs/ids.
+    ggml_tensor * build_moe_ffn_tiered(
+             ggml_tensor * cur,
+             ggml_tensor * gate_inp,
+             ggml_tensor * const up_exps_t[4],
+             ggml_tensor * const gate_exps_t[4],
+             ggml_tensor * const down_exps_t[4],
+             int64_t   n_expert,
+             int64_t   n_expert_used,
+     llm_ffn_op_type   type_op,
+                bool   norm_w,
+               float   w_scale,
+                int   il) const;
+
+    // the per-tier remap tables of one MoE block: I32 [1, n_expert] per tier, row e = the local
+    // id of global expert e in that tier or -1; delivered as a graph input (constant data).
+    // A tier without experts (or of a non-tiered layer) leaves remap[t] = nullptr.
+    void build_inp_tier_remap(int il, ggml_tensor * remap[4]) const;
 
     //
     // inputs

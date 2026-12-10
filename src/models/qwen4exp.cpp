@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -226,6 +227,73 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
+    // per-expert importance tiers (qwen4exp.expert_tiers, written by qwen4-moe-tiers.py): when
+    // present, every MoE block's experts are split into hot/mid/cold tier tensors and the flat
+    // KV expert_tier_counts / per-layer expert_tier_ids.<il> arrays define the membership (the
+    // ids array is [hot ids][mid ids][cold ids], ascending within each tier, so the local id of
+    // a global expert is its position in its tier slice).  The router (ffn_gate_inp) and
+    // qwen4exp.expert_count stay unchanged: tiering displaces no routing.
+    std::string expert_tiers;
+    ml.get_key(LLM_KV_EXPERT_TIERS, expert_tiers, false);
+    const bool tiers_present = !expert_tiers.empty();
+    // the tier names are informational: their count fixes the tier count (3 = hot,mid,cold;
+    // 4 = shared,multi,single,rare); the ids/counts arrays and the t0..t3 tensors use it
+    int n_tiers = 0;
+    if (tiers_present) {
+        std::vector<std::string> names;
+        std::istringstream ts(expert_tiers);
+        std::string item;
+        while (std::getline(ts, item, ',')) {
+            names.push_back(item);
+        }
+        n_tiers = (int) names.size();
+        if (n_tiers < 1 || n_tiers > 4) {
+            throw std::runtime_error(format("%s is '%s': expected 1..4 comma-separated tier names",
+                    ml.llm_kv(LLM_KV_EXPERT_TIERS).c_str(), expert_tiers.c_str()));
+        }
+    }
+    std::vector<uint32_t> tier_counts;
+    std::vector<std::array<std::vector<int32_t>, 4>> tier_ids(n_layer_all);
+    if (tiers_present) {
+        ml.get_arr(LLM_KV_EXPERT_TIER_COUNTS, tier_counts);
+        if ((int64_t) tier_counts.size() != (int64_t) n_tiers * n_layer_all) {
+            throw std::runtime_error(format("%s has %zu entries, expected %d per MoE block (%d)",
+                    ml.llm_kv(LLM_KV_EXPERT_TIER_COUNTS).c_str(), tier_counts.size(), n_tiers, n_tiers * n_layer_all));
+        }
+        const std::string ids_prefix = ml.llm_kv(LLM_KV_EXPERT_TIER_IDS) + ".";
+        for (int il = 0; il < n_layer_all; ++il) {
+            std::vector<uint32_t> ids_u32;
+            ml.get_arr(ids_prefix + std::to_string(il), ids_u32);
+            std::vector<int32_t> ids(ids_u32.begin(), ids_u32.end());
+            if ((int64_t) ids.size() != n_expert) {
+                throw std::runtime_error(format("%s%d has %zu ids, expected the expert count (%" PRId64 ")",
+                        ids_prefix.c_str(), il, ids.size(), n_expert));
+            }
+            // the ids must be a partition of [0, n_expert): every expert in exactly one tier
+            size_t off = 0;
+            std::vector<bool> seen(n_expert, false);
+            for (int t = 0; t < n_tiers; ++t) {
+                const uint32_t n_t = tier_counts[3 * il + t];
+                if (off + n_t > ids.size()) {
+                    throw std::runtime_error(format("%s counts do not sum to the expert count at block %d",
+                            ids_prefix.c_str(), il));
+                }
+                tier_ids[il][t].assign(ids.begin() + off, ids.begin() + off + n_t);
+                off += n_t;
+                for (const int32_t g : tier_ids[il][t]) {
+                    if (g < 0 || g >= n_expert || seen[g]) {
+                        throw std::runtime_error(format("%s%d is not a partition of the expert ids (tier %d, id %d)",
+                                ids_prefix.c_str(), il, t, g));
+                    }
+                    seen[g] = true;
+                }
+            }
+            if (off != ids.size()) {
+                throw std::runtime_error(format("%s%d ids beyond the three tiers", ids_prefix.c_str(), il));
+            }
+        }
+    }
+
     auto load_block = [&](int il, int flags) {
         auto & layer = layers[il];
 
@@ -309,8 +377,28 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+
+        if (tiers_present) {
+            // the tiered file: blk.N.ffn_{gate,up,down}_exps_t{0..n_tiers-1} replace the monolithic
+            // expert tensors; a tier with no experts has no tensor and no remap
+            static const llm_tensor tier_gate[4] = { LLM_TENSOR_FFN_GATE_EXPS_T0, LLM_TENSOR_FFN_GATE_EXPS_T1, LLM_TENSOR_FFN_GATE_EXPS_T2, LLM_TENSOR_FFN_GATE_EXPS_T3 };
+            static const llm_tensor tier_up[4]   = { LLM_TENSOR_FFN_UP_EXPS_T0,   LLM_TENSOR_FFN_UP_EXPS_T1,   LLM_TENSOR_FFN_UP_EXPS_T2,   LLM_TENSOR_FFN_UP_EXPS_T3   };
+            static const llm_tensor tier_down[4] = { LLM_TENSOR_FFN_DOWN_EXPS_T0, LLM_TENSOR_FFN_DOWN_EXPS_T1, LLM_TENSOR_FFN_DOWN_EXPS_T2, LLM_TENSOR_FFN_DOWN_EXPS_T3 };
+            layer.ffn_exps_tiered = true;
+            for (int t = 0; t < n_tiers; ++t) {
+                const int64_t n_t = (int64_t) tier_ids[il][t].size();
+                if (n_t == 0) {
+                    continue;
+                }
+                layer.ffn_exps_tier_ids[t] = tier_ids[il][t];
+                layer.ffn_gate_exps_t[t] = create_tensor(tn(tier_gate[t], "weight", il), { n_embd, n_ff_exp, n_t }, flags);
+                layer.ffn_up_exps_t[t]   = create_tensor(tn(tier_up[t],   "weight", il), { n_embd, n_ff_exp, n_t }, flags);
+                layer.ffn_down_exps_t[t] = create_tensor(tn(tier_down[t], "weight", il), { n_ff_exp, n_embd, n_t }, flags);
+            }
+        } else {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1300,18 +1388,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
+    ggml_tensor * moe_out = nullptr;
+    if (model.layers[il].ffn_exps_tiered) {
+        // per-expert importance tiers: the routing is computed once exactly as build_moe_ffn does
+        // (the router is unchanged), then each tier's expert GEMMs run on its own tensors with the
+        // selected ids remapped to tier-local ids; see build_moe_ffn_tiered
+        moe_out = build_moe_ffn_tiered(cur,
             model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
-            nullptr,
+            model.layers[il].ffn_up_exps_t,
+            model.layers[il].ffn_gate_exps_t,
+            model.layers[il].ffn_down_exps_t,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            il);
+    } else {
+        moe_out =
+            build_moe_ffn(cur,
+                model.layers[il].ffn_gate_inp,
+                model.layers[il].ffn_up_exps,
+                model.layers[il].ffn_gate_exps,
+                model.layers[il].ffn_down_exps,
+                nullptr,
+                n_expert, n_expert_used,
+                LLM_FFN_SILU, true,
+                hparams.expert_weights_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+                nullptr, model.layers[il].ffn_gate_up_exps);
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference

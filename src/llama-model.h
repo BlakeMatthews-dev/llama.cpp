@@ -374,6 +374,18 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps_b     = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
 
+    // ff MoE per-expert importance tiers (qwen4exp, see qwen4-moe-tiers.py): tiers 0..3 in
+    // ascending breadth order, e.g. shared/multi/single/rare or the 3-tier hot/mid/cold.  The
+    // router (ffn_gate_inp) and n_expert are unchanged; the tier tensors replace ffn_*_exps
+    // for a tiered layer.  ffn_exps_tier_ids[t] lists the global expert ids of tier t in the
+    // tier tensor's local (slab) order - the remap table that maps a selected global id to its
+    // local id (or -1) in each tier.
+    struct ggml_tensor * ffn_gate_exps_t[4] = { nullptr, nullptr, nullptr, nullptr };
+    struct ggml_tensor * ffn_up_exps_t[4]   = { nullptr, nullptr, nullptr, nullptr };
+    struct ggml_tensor * ffn_down_exps_t[4] = { nullptr, nullptr, nullptr, nullptr };
+    std::array<std::vector<int32_t>, 4> ffn_exps_tier_ids;
+    bool ffn_exps_tiered = false;
+
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up   = nullptr;

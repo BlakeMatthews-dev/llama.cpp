@@ -449,6 +449,18 @@ void llm_graph_input_moe_mask::set_input(const llama_ubatch *) {
     memcpy(mask->data, data.data(), ggml_nbytes(mask));
 }
 
+void llm_graph_input_tier_remap::set_input(const llama_ubatch *) {
+    // the tables are constant; the refresh (like the MoE mask input's) keeps the input
+    // tensors valid across reused graphs
+    for (int t = 0; t < 4; ++t) {
+        if (remap[t] == nullptr) {
+            continue;
+        }
+        GGML_ASSERT(ggml_backend_buffer_is_host(remap[t]->buffer));
+        memcpy(remap[t]->data, data[t].data(), ggml_nbytes(remap[t]));
+    }
+}
+
 void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
 
@@ -2465,6 +2477,14 @@ bool llm_moe_hist_enabled() {
     return enabled;
 }
 
+bool llm_moe_hess_enabled() {
+    static const bool enabled = []() {
+        const char * path = std::getenv("LLAMA_MOE_HESS");
+        return path != nullptr && path[0] != '\0';
+    }();
+    return enabled;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2619,6 +2639,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_set_output(hist);
         res->t_moe_hist.push_back({ il, hist });
         ggml_build_forward_expand(gf, hist);
+    }
+
+    // diagnostic (env LLAMA_MOE_HESS): also expose the MoE input of the block, so the per-expert input
+    // Hessians H_e = sum x x^T over the tokens routed to e can be accumulated offline (routed-cone
+    // calibration, RQ-O30).  the same conditions as the histogram: real router ids only
+    if (llm_moe_hess_enabled() && selected_experts_in == nullptr && !cparams.moe_random_routing && n_tokens > 0) {
+        ggml_tensor * inp = ggml_cont(ctx0, cur); // [n_embd, n_tokens] F32
+        ggml_tensor * ids = ggml_cont(ctx0, selected_experts); // [n_expert_used, n_tokens] I32
+        ggml_format_name(inp, "ffn_moe_inp-%d", il);
+        ggml_format_name(ids, "ffn_moe_hess_ids-%d", il);
+        ggml_set_output(inp);
+        ggml_set_output(ids);
+        res->t_moe_hess.push_back({ il, inp, ids });
+        ggml_build_forward_expand(gf, inp);
+        ggml_build_forward_expand(gf, ids);
     }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2984,6 +3019,243 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
+ggml_tensor * llm_graph_context::build_moe_ffn_tiered(
+         ggml_tensor * cur,
+         ggml_tensor * gate_inp,
+         ggml_tensor * const up_exps_t[4],
+         ggml_tensor * const gate_exps_t[4],
+         ggml_tensor * const down_exps_t[4],
+             int64_t   n_expert,
+             int64_t   n_expert_used,
+     llm_ffn_op_type   type_op,
+                bool   norm_w,
+               float   w_scale,
+                 int   il) const {
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[1];
+
+    GGML_ASSERT(type_op == LLM_FFN_SILU); // the qwen4exp shape: separate gate/up, no biases, softmax gating
+
+    // which tiers exist (a tier may be empty in an extreme plan)
+    bool has_tier[4] = {};
+    for (int t = 0; t < 4; ++t) {
+        has_tier[t] = up_exps_t[t] != nullptr && gate_exps_t[t] != nullptr && down_exps_t[t] != nullptr;
+        if (has_tier[t]) {
+            GGML_ASSERT(up_exps_t[t]->ne[0] == n_embd && gate_exps_t[t]->ne[0] == n_embd);
+            GGML_ASSERT(up_exps_t[t]->ne[2] > 0 && up_exps_t[t]->ne[2] <= n_expert);
+        }
+    }
+    GGML_ASSERT(has_tier[0] || has_tier[1] || has_tier[2] || has_tier[3]);
+
+    // ---- routing: computed exactly as build_moe_ffn does; the router is unchanged by tiering,
+    // so the histogram/mask/trace hooks see the same selections as the monolithic model
+    ggml_tensor * logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+    cb(logits, "ffn_moe_logits", il);
+
+    // diagnostic/A-B: restrict the routing to the kept experts (LLAMA_MOE_MASK), see llm_graph_input_moe_mask
+    if (llm_moe_mask_enabled() && !cparams.moe_random_routing) {
+        const auto & rows = *llm_moe_mask();
+        // a mask row longer than the expert count was made for a model with more experts: ignore it
+        static const bool mask_row_overflow = [this]() {
+            for (const auto & row : *llm_moe_mask()) {
+                if (row.size() > (size_t) hparams.n_expert) {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        if (mask_row_overflow) {
+            static const bool warned = [this]() {
+                LLAMA_LOG_WARN("MoE mask: a row reaches past the %d experts of this model, the mask is ignored\n", hparams.n_expert);
+                return true;
+            }();
+            GGML_UNUSED(warned);
+        } else if (il >= 0 && (size_t) il < rows.size()) {
+            logits = ggml_add(ctx0, logits, build_inp_moe_mask(il)); // [n_expert, n_tokens] + [n_expert]
+            cb(logits, "ffn_moe_logits_masked", il);
+        }
+    }
+
+    ggml_tensor * probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
+    cb(probs, "ffn_moe_probs", il);
+
+    // select experts
+    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, probs, n_expert_used); // [n_expert_used, n_tokens]
+    cb(selected_experts->src[0], "ffn_moe_argsort", il);
+    cb(selected_experts, "ffn_moe_topk", il);
+
+    // diagnostic (env LLAMA_MOE_HIST): the raw router selections, before any tiering
+    if (llm_moe_hist_enabled() && !cparams.moe_random_routing && n_tokens > 0) {
+        ggml_tensor * hist = ggml_cont(ctx0, selected_experts); // [n_expert_used, n_tokens]
+        ggml_format_name(hist, "ffn_moe_hist-%d", il);
+        ggml_set_output(hist);
+        res->t_moe_hist.push_back({ il, hist });
+        ggml_build_forward_expand(gf, hist);
+    }
+
+    // diagnostic (env LLAMA_MOE_HESS): the MoE input and the router ids, for the per-expert
+    // input Hessians of the routed tokens (RQ-O30)
+    if (llm_moe_hess_enabled() && !cparams.moe_random_routing && n_tokens > 0) {
+        ggml_tensor * inp = ggml_cont(ctx0, cur); // [n_embd, n_tokens] F32
+        ggml_tensor * ids = ggml_cont(ctx0, selected_experts); // [n_expert_used, n_tokens] I32
+        ggml_format_name(inp, "ffn_moe_inp-%d", il);
+        ggml_format_name(ids, "ffn_moe_hess_ids-%d", il);
+        ggml_set_output(inp);
+        ggml_set_output(ids);
+        res->t_moe_hess.push_back({ il, inp, ids });
+        ggml_build_forward_expand(gf, inp);
+        ggml_build_forward_expand(gf, ids);
+    }
+
+    probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+
+    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    cb(weights, "ffn_moe_weights", il);
+
+    if (norm_w) {
+        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        cb(weights_sum, "ffn_moe_weights_sum", il);
+
+        if (hparams.expert_weights_norm_eps > 0.0f) {
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
+        } else {
+            // Avoid division by zero, clamp to smallest number representable by F16
+            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        }
+        cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+
+        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+        cb(weights, "ffn_moe_weights_norm", il);
+
+        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+    }
+    if (w_scale != 0.0f && w_scale != 1.0f) {
+        weights = ggml_scale(ctx0, weights, w_scale);
+        cb(weights, "ffn_moe_weights_scaled", il);
+    }
+
+    ggml_build_forward_expand(gf, weights);
+
+    // compute the expert input before the remap lookup, so that the scheduler prefetches it for the CPU part
+    ggml_build_forward_expand(gf, cur);
+
+    // ---- the tier remap tables (constant graph inputs): remap[t][global_id] = local id or -1
+    ggml_tensor * remap[4] = { nullptr, nullptr, nullptr, nullptr };
+    build_inp_tier_remap(il, remap);
+
+    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+
+    // the selected ids as one contiguous flat vector, for the remap lookups
+    ggml_tensor * sel_cont = ggml_cont(ctx0, selected_experts);              // [n_expert_used, n_tokens] I32
+    ggml_tensor * sel_flat = ggml_reshape_1d(ctx0, sel_cont, n_expert_used * n_tokens);
+
+    // ---- per tier: map the selected ids to local ids (invalid slots clamp to 0), run the
+    // expert GEMMs on the tier tensors, and zero the slots whose expert is not in this tier.
+    // the garbage GEMM of a clamped slot is finite, and adding exact zeros keeps the tier sum
+    // bitwise identical to the classic monolithic path
+    ggml_tensor * experts_total = nullptr;
+
+    for (int t = 0; t < 4; ++t) {
+        if (!has_tier[t] || remap[t] == nullptr) {
+            continue;
+        }
+
+        ggml_tensor * local = ggml_get_rows(ctx0, remap[t], sel_flat);       // [1, n_used*n_tokens] I32
+        local = ggml_reshape_2d(ctx0, local, n_expert_used, n_tokens);
+
+        ggml_tensor * f_local = ggml_cast(ctx0, local, GGML_TYPE_F32);       // [n_expert_used, n_tokens]
+
+        // ids for the GEMMs: an invalid slot (-1) is clamped to local id 0 (its output is zeroed)
+        ggml_tensor * ids = ggml_cast(ctx0, ggml_clamp(ctx0, f_local, 0.0f, INFINITY), GGML_TYPE_I32);
+
+        // slot mask: (local + 1) clamped to [0, 1] is 1 exactly for the valid slots
+        ggml_tensor * mask = ggml_clamp(ctx0, ggml_scale_bias(ctx0, f_local, 1.0f, 1.0f), 0.0f, 1.0f);
+        mask = ggml_reshape_3d(ctx0, mask, 1, n_expert_used, n_tokens);
+
+        ggml_tensor * up = ggml_mul_mat_id(ctx0, up_exps_t[t], cur, ids);    // [n_ff, n_used, n_tokens]
+        cb(up, "ffn_moe_up", il);
+
+        ggml_tensor * gate = ggml_mul_mat_id(ctx0, gate_exps_t[t], cur, ids); // [n_ff, n_used, n_tokens]
+        cb(gate, "ffn_moe_gate", il);
+
+        ggml_tensor * act = nullptr;
+        switch (type_op) {
+            case LLM_FFN_SILU:
+                {
+                    // the optional swiglu clamp, as in build_moe_ffn
+                    if (il >= 0) {
+                        const float limit = hparams.swiglu_clamp_exp[il];
+                        constexpr float eps = 1e-6f;
+                        if (limit > eps) {
+                            ggml_tensor * up_c = ggml_clamp(ctx0, up, -limit, limit);
+                            cb(up_c, "ffn_moe_up_clamped", il);
+                            ggml_tensor * gate_act = ggml_silu(ctx0, gate);
+                            cb(gate_act, "ffn_moe_silu", il);
+                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                            cb(gate_act, "ffn_moe_silu_clamped", il);
+                            act = ggml_mul(ctx0, gate_act, up_c);
+                            break;
+                        }
+                    }
+                    act = ggml_swiglu_split(ctx0, gate, up);
+                } break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+        cb(act, "ffn_moe_swiglu", il);
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx0, down_exps_t[t], act, ids);  // [n_embd, n_used, n_tokens]
+        cb(out, "ffn_moe_down", il);
+
+        out = ggml_mul(ctx0, out, mask);
+        cb(out, "ffn_moe_tier", il);
+
+        experts_total = experts_total == nullptr ? out : ggml_add(ctx0, experts_total, out);
+    }
+
+    GGML_ASSERT(experts_total != nullptr);
+
+    // exactly the classic aggregation: weight each slot, then sum the slot views in slot order.
+    // a slot is nonzero in exactly one tier (the others contribute exact zeros), so the
+    // monolithic and tiered graphs evaluate bitwise the same for equal weights
+    ggml_tensor * experts = ggml_mul(ctx0, experts_total, weights);
+    cb(experts, "ffn_moe_weighted", il);
+
+    ggml_build_forward_expand(gf, experts);
+
+    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+
+    assert(n_expert_used > 0);
+
+    // order the views before the adds; per-layer n_expert_used bounds the graph during warmup
+    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+
+        ggml_build_forward_expand(gf, cur_experts[i]);
+    }
+
+    // aggregate experts
+    ggml_tensor * moe_out = cur_experts[0];
+
+    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+
+        ggml_build_forward_expand(gf, moe_out);
+    }
+
+    if (n_expert_used_il == 1) {
+        // avoid returning a non-contiguous tensor
+        moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    cb(moe_out, "ffn_moe_out", il);
+
+    return moe_out;
+}
+
 // input embeddings with optional lora
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
@@ -3266,6 +3538,32 @@ ggml_tensor * llm_graph_context::build_inp_moe_mask(int il) const {
     ggml_tensor * cur = inp->mask;
     res->add_input(std::move(inp));
     return cur;
+}
+
+void llm_graph_context::build_inp_tier_remap(int il, ggml_tensor * remap[4]) const {
+    const llama_layer & ml = model.layers[il];
+    const int64_t n_expert = hparams.n_expert;
+
+    auto inp = std::make_unique<llm_graph_input_tier_remap>();
+
+    for (int t = 0; t < 4; ++t) {
+        remap[t] = nullptr;
+        if (ml.ffn_exps_tier_ids[t].empty()) {
+            continue; // an empty tier has no tensor and no remap
+        }
+        // table[t][global_id] = local id (the position in the tier's slab order) or -1
+        inp->data[t].assign(n_expert, -1);
+        int32_t local = 0;
+        for (const int32_t g : ml.ffn_exps_tier_ids[t]) {
+            inp->data[t][g] = local++;
+        }
+        inp->remap[t] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_expert);
+        ggml_set_input(inp->remap[t]);
+        cb(inp->remap[t], "inp_tier_remap", -1);
+        remap[t] = inp->remap[t];
+    }
+
+    res->add_input(std::move(inp));
 }
 
 ggml_tensor * llm_graph_context::build_inp_moe_ids(int64_t n_used, int64_t n_rows) const {
