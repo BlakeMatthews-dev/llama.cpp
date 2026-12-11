@@ -306,10 +306,11 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
+        // a scheduler can serve any graph of up to max_nodes nodes
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload;
+                && op_offload == other.op_offload
+                && max_nodes  <= other.max_nodes;
         }
     };
 
