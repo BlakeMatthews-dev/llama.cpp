@@ -495,6 +495,17 @@ struct moe_hess_state {
 
         std::lock_guard<std::mutex> lock(mu);
 
+        static const bool debug = []() {
+            const char * e = std::getenv("LLAMA_MOE_HESS_DEBUG");
+            return e != nullptr && e[0] != '\0';
+        }();
+        if (debug) {
+            for (const auto & it : items) {
+                fprintf(stderr, "HESSDBG record call: %zu items, il=%d n_tokens=%lld\n",
+                        items.size(), it.il, (long long) it.ids->ne[1]);
+            }
+        }
+
         for (const auto & it : items) {
             const int il = it.il;
             if (il < 0 || il >= n_layer || !want[il] || it.inp == nullptr || it.ids == nullptr) {

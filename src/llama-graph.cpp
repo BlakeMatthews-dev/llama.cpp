@@ -1698,6 +1698,7 @@ void llm_graph_result::reset() {
     t_sampling_all.clear();
     t_moe_ids.clear();
     t_moe_hist.clear();
+    t_moe_hess.clear();
 
     params = {};
 
